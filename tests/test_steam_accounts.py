@@ -1,4 +1,6 @@
-from steam_accounts import parse_loginusers_vdf, steam_id64_to_account_id
+from config import AppConfig
+from main import _select_initial_account
+from steam_accounts import SteamAccount, parse_loginusers_vdf, steam_id64_to_account_id
 
 
 def test_parse_loginusers_selects_recent_account_first():
@@ -35,3 +37,25 @@ def test_vdf_does_not_expose_unrelated_secret_fields():
     account = parse_loginusers_vdf(text)[0]
     assert not hasattr(account, "Token")
     assert "secret" not in repr(account)
+
+
+def _account(account_id: int, *, recent: bool = False) -> SteamAccount:
+    return SteamAccount(
+        steam_id64=str(76561197960265728 + account_id),
+        account_id=account_id,
+        account_name=f"account-{account_id}",
+        persona_name=f"Player {account_id}",
+        most_recent=recent,
+        timestamp=100,
+    )
+
+
+def test_single_discovered_account_is_selected_automatically():
+    selected = _select_initial_account(AppConfig(), [_account(123456)])
+    assert selected.account_id == 123456
+    assert selected.steam_id64 == "76561197960389184"
+
+
+def test_multiple_discovered_accounts_are_not_silently_guessed():
+    config = AppConfig()
+    assert _select_initial_account(config, [_account(111), _account(222)]) == config

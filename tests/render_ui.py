@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from config import AppConfig
 from hero_assets import HeroCatalog, HeroImageCache
 from opendota_service import parse_matches
+from player_reader import MatchPlayer, PlayerSnapshot, TEAM_DIRE, TEAM_RADIANT
 from qt_ui import APP_STYLE, MainWindow
 from storage import Storage
 
@@ -57,11 +58,27 @@ def main() -> int:
     })
     images = HeroImageCache(output / "cache", catalog)
     window = MainWindow(storage, AppConfig(account_id=account_id), [], catalog, images)
+    window.set_player_snapshot(
+        PlayerSnapshot(
+            pid=4242,
+            raw_count=6,
+            capacity=8,
+            players=(
+                MatchPlayer(76561197960389184, account_id, TEAM_RADIANT, 0, 54),
+                MatchPlayer(76561197960465728, 200000, TEAM_RADIANT, 3, 42),
+                MatchPlayer(76561197960565728, 300000, TEAM_DIRE, 128, 61),
+                MatchPlayer(76561197960665728, 400000, TEAM_DIRE, 130, None),
+            ),
+            discarded_count=2,
+            duplicate_count=1,
+            read_error_count=0,
+        )
+    )
     window.resize(1260, 820)
     window.refresh(mmr, 50)
     window.show()
     app.processEvents()
-    names = ("dashboard", "matches", "heroes", "analytics", "settings")
+    names = ("dashboard", "matches", "players", "heroes", "analytics", "settings")
     for index, name in enumerate(names):
         window.stack.setCurrentIndex(index)
         app.processEvents()

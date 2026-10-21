@@ -9,6 +9,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -36,6 +37,7 @@ from analytics import summarize_heroes, summarize_mmr_periods, summarize_winrate
 from config import AppConfig
 from hero_assets import HeroCatalog, HeroImageCache
 from models import MatchRecord
+from player_reader import MatchPlayer, PlayerSnapshot, TEAM_DIRE, TEAM_RADIANT
 from steam_accounts import SteamAccount
 from storage import MMRChange, Storage
 
@@ -45,29 +47,46 @@ COLORS = {
     "sidebar": "#121019",
     "card": "#191620",
     "card_alt": "#201b29",
+    "popup": "#18141f",
     "text": "#f4f0f8",
-    "muted": "#9c95aa",
+    "text_secondary": "#aaa2b8",
+    "text_selected": "#ffffff",
+    "text_hover": "#ffffff",
+    "text_disabled": "#6f687a",
     "purple": "#8b5cf6",
     "purple2": "#b197fc",
+    "selection": "#6842bd",
+    "hover": "#2b2339",
+    "focus": "#a980ff",
     "green": "#31d17c",
     "red": "#ff5f6d",
     "border": "#2d2738",
 }
+# Backward-compatible semantic alias used by existing labels and charts.
+COLORS["muted"] = COLORS["text_secondary"]
 
 
 APP_STYLE = f"""
 * {{ font-family: "Segoe UI"; color: {COLORS['text']}; }}
+*:disabled {{ color: {COLORS['text_disabled']}; }}
 QMainWindow, QWidget#root {{ background: {COLORS['bg']}; }}
 QFrame#sidebar {{ background: {COLORS['sidebar']}; border-right: 1px solid {COLORS['border']}; }}
 QFrame[card="true"] {{ background: {COLORS['card']}; border: 1px solid {COLORS['border']}; border-radius: 16px; }}
 QFrame[match="win"] {{ background: #12251c; border: 1px solid #245c3c; border-radius: 14px; }}
 QFrame[match="loss"] {{ background: #28171d; border: 1px solid #64303b; border-radius: 14px; }}
 QFrame[match="unknown"] {{ background: {COLORS['card']}; border: 1px solid {COLORS['border']}; border-radius: 14px; }}
+QFrame[playerCard="true"] {{ background: {COLORS['card']}; border: 1px solid {COLORS['border']}; border-radius: 12px; }}
+QLabel#radiantBadge {{ color: {COLORS['green']}; font-weight: 700; }}
+QLabel#direBadge {{ color: {COLORS['red']}; font-weight: 700; }}
+QLabel#selfBadge {{ color: {COLORS['purple2']}; font-weight: 800; }}
 QPushButton {{ background: {COLORS['card_alt']}; border: 1px solid {COLORS['border']}; border-radius: 10px; padding: 9px 14px; font-weight: 600; }}
-QPushButton:hover {{ background: #2b2339; border-color: {COLORS['purple']}; }}
+QPushButton:hover {{ background: {COLORS['hover']}; color: {COLORS['text_hover']}; border-color: {COLORS['purple']}; }}
 QPushButton:pressed {{ background: #372b4d; }}
+QPushButton:focus {{ border-color: {COLORS['focus']}; }}
+QPushButton:disabled {{ background: #15121a; color: {COLORS['text_disabled']}; border-color: #25202d; }}
 QPushButton#primary {{ background: {COLORS['purple']}; border: none; }}
 QPushButton#primary:hover {{ background: #9c72f7; }}
+QPushButton#primary:disabled {{ background: #403451; color: {COLORS['text_disabled']}; }}
 QPushButton[nav="true"] {{ background: transparent; border: none; color: {COLORS['muted']}; text-align: left; padding: 12px 16px; }}
 QPushButton[nav="true"]:hover {{ background: #1d1826; color: white; }}
 QPushButton[nav="true"]:checked {{ background: #2a203a; color: {COLORS['purple2']}; border-left: 3px solid {COLORS['purple']}; }}
@@ -75,16 +94,32 @@ QLabel#title {{ font-size: 26px; font-weight: 700; }}
 QLabel#sectionTitle {{ font-size: 18px; font-weight: 700; }}
 QLabel#statValue {{ font-size: 27px; font-weight: 700; }}
 QLabel#muted {{ color: {COLORS['muted']}; }}
-QLineEdit, QSpinBox, QComboBox {{ background: #131018; border: 1px solid {COLORS['border']}; border-radius: 9px; padding: 8px; min-height: 20px; }}
-QLineEdit:focus, QSpinBox:focus, QComboBox:focus {{ border-color: {COLORS['purple']}; }}
+QLineEdit, QSpinBox, QComboBox {{ background: #131018; color: {COLORS['text']}; border: 1px solid {COLORS['border']}; border-radius: 9px; padding: 8px; min-height: 20px; selection-background-color: {COLORS['selection']}; selection-color: {COLORS['text_selected']}; }}
+QLineEdit:hover, QSpinBox:hover, QComboBox:hover {{ border-color: #59466f; }}
+QLineEdit:focus, QSpinBox:focus, QComboBox:focus {{ border: 1px solid {COLORS['focus']}; }}
+QLineEdit:disabled, QSpinBox:disabled, QComboBox:disabled {{ background: #111015; color: {COLORS['text_disabled']}; border-color: #24202b; }}
+QComboBox::drop-down {{ border: none; width: 28px; }}
+QComboBox QAbstractItemView {{ background: {COLORS['popup']}; color: {COLORS['text']}; border: 1px solid {COLORS['border']}; border-radius: 8px; outline: 0; padding: 5px; selection-background-color: {COLORS['selection']}; selection-color: {COLORS['text_selected']}; }}
+QComboBox QAbstractItemView::item {{ color: {COLORS['text']}; background: transparent; min-height: 30px; padding: 4px 10px; border-radius: 5px; }}
+QComboBox QAbstractItemView::item:hover {{ background: {COLORS['hover']}; color: {COLORS['text_hover']}; }}
+QComboBox QAbstractItemView::item:selected {{ background: {COLORS['selection']}; color: {COLORS['text_selected']}; }}
+QComboBox QAbstractItemView::item:disabled {{ color: {COLORS['text_disabled']}; }}
 QScrollArea {{ border: none; background: transparent; }}
 QScrollArea > QWidget > QWidget {{ background: {COLORS['bg']}; }}
 QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
 QScrollBar::handle:vertical {{ background: #3b3348; border-radius: 5px; min-height: 32px; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
-QListWidget {{ background: transparent; border: none; outline: none; }}
-QListWidget::item {{ background: transparent; border: none; }}
-QToolTip {{ background: #241f2c; color: white; border: 1px solid {COLORS['border']}; }}
+QListWidget {{ background: transparent; color: {COLORS['text']}; border: none; outline: none; }}
+QListWidget::item {{ background: transparent; color: {COLORS['text']}; border: none; border-radius: 6px; }}
+QListWidget::item:hover {{ background: {COLORS['hover']}; color: {COLORS['text_hover']}; }}
+QListWidget::item:selected {{ background: {COLORS['selection']}; color: {COLORS['text_selected']}; }}
+QListWidget::item:disabled {{ color: {COLORS['text_disabled']}; }}
+QMenu {{ background: {COLORS['popup']}; color: {COLORS['text']}; border: 1px solid {COLORS['border']}; padding: 6px; }}
+QMenu::item {{ background: transparent; color: {COLORS['text']}; border-radius: 6px; padding: 7px 26px 7px 12px; margin: 1px 0; }}
+QMenu::item:selected {{ background: {COLORS['selection']}; color: {COLORS['text_selected']}; }}
+QMenu::item:disabled {{ background: transparent; color: {COLORS['text_disabled']}; }}
+QMenu::separator {{ background: {COLORS['border']}; height: 1px; margin: 5px 8px; }}
+QToolTip {{ background: #241f2c; color: {COLORS['text']}; border: 1px solid {COLORS['border']}; padding: 5px; }}
 """
 
 
@@ -425,6 +460,158 @@ class HeroesPage(QWidget):
         layout.addWidget(self.scroll, 1)
 
 
+class MatchPlayerCard(QFrame):
+    def __init__(self, player: MatchPlayer, my_account_id: int | None) -> None:
+        super().__init__()
+        self.setProperty("playerCard", True)
+        box = QVBoxLayout(self)
+        box.setContentsMargins(15, 12, 15, 12)
+        box.setSpacing(7)
+
+        heading = QHBoxLayout()
+        role = QLabel("Radiant" if player.team == TEAM_RADIANT else "Dire")
+        role.setObjectName("radiantBadge" if player.team == TEAM_RADIANT else "direBadge")
+        heading.addWidget(role)
+        if player.account_id == my_account_id:
+            myself = QLabel("Я")
+            myself.setObjectName("selfBadge")
+            heading.addWidget(myself)
+        heading.addStretch()
+        slot = QLabel(f"Слот {player.player_slot}")
+        slot.setObjectName("muted")
+        heading.addWidget(slot)
+        box.addLayout(heading)
+
+        steam = QLabel(f"Steam ID64: {player.steam_id64}")
+        steam.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        account = QLabel(f"Dotabuff ID: {player.account_id}")
+        account.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        rank = QLabel(
+            f"Rank tier: {player.rank_tier}"
+            if player.rank_tier is not None
+            else "Rank tier: недоступен"
+        )
+        rank.setObjectName("muted")
+        box.addWidget(steam)
+        box.addWidget(account)
+        box.addWidget(rank)
+
+        actions = QHBoxLayout()
+        copy = QPushButton("Копировать ID")
+        copy.setToolTip("Скопировать Dotabuff account_id")
+        copy.clicked.connect(
+            lambda _checked=False, value=str(player.account_id):
+            QApplication.clipboard().setText(value)
+        )
+        link = QPushButton("Открыть Dotabuff")
+        link.clicked.connect(
+            lambda _checked=False, account_id=player.account_id:
+            webbrowser.open(f"https://www.dotabuff.com/players/{account_id}")
+        )
+        actions.addWidget(copy)
+        actions.addWidget(link)
+        box.addLayout(actions)
+
+
+class PlayersPage(QWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        self.snapshot: PlayerSnapshot | None = None
+        self.my_account_id: int | None = None
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(28, 24, 28, 24)
+        outer.setSpacing(14)
+        title = QLabel("Игроки матча")
+        title.setObjectName("title")
+        outer.addWidget(title)
+        self.status = QLabel("ID недоступен · ожидание данных из Dota 2")
+        self.status.setObjectName("muted")
+        self.status.setWordWrap(True)
+        outer.addWidget(self.status)
+
+        columns = QHBoxLayout()
+        columns.setSpacing(14)
+        self.radiant_cards = self._team_column(columns, "Radiant", COLORS["green"])
+        self.dire_cards = self._team_column(columns, "Dire", COLORS["red"])
+        outer.addLayout(columns, 1)
+        self._show_empty(self.radiant_cards)
+        self._show_empty(self.dire_cards)
+
+    @staticmethod
+    def _team_column(parent: QHBoxLayout, title: str, color: str) -> QVBoxLayout:
+        frame = QFrame()
+        frame.setProperty("card", True)
+        frame_box = QVBoxLayout(frame)
+        frame_box.setContentsMargins(16, 16, 16, 16)
+        heading = QLabel(title)
+        heading.setStyleSheet(f"font-size: 18px; font-weight: 800; color: {color};")
+        frame_box.addWidget(heading)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        cards = QVBoxLayout(content)
+        cards.setContentsMargins(0, 4, 0, 0)
+        cards.setSpacing(10)
+        cards.setAlignment(Qt.AlignmentFlag.AlignTop)
+        scroll.setWidget(content)
+        frame_box.addWidget(scroll, 1)
+        parent.addWidget(frame, 1)
+        return cards
+
+    @staticmethod
+    def _show_empty(layout: QVBoxLayout) -> None:
+        empty = QLabel("ID недоступен")
+        empty.setObjectName("muted")
+        empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(empty)
+
+    def set_unavailable(self, reason: str) -> None:
+        self.snapshot = None
+        self.status.setText(f"ID недоступен · {reason}")
+        for layout in (self.radiant_cards, self.dire_cards):
+            clear_layout(layout)
+            self._show_empty(layout)
+
+    def set_snapshot(
+        self,
+        snapshot: PlayerSnapshot,
+        my_account_id: int | None,
+    ) -> None:
+        self.snapshot = snapshot
+        self.my_account_id = my_account_id
+        for layout in (self.radiant_cards, self.dire_cards):
+            clear_layout(layout)
+
+        if not snapshot.players:
+            self.status.setText(
+                "ID недоступен · матч не найден / игрок не в матче · "
+                f"исходных записей: {snapshot.raw_count} · capacity: {snapshot.capacity}"
+            )
+            self._show_empty(self.radiant_cards)
+            self._show_empty(self.dire_cards)
+            return
+
+        details = [
+            f"исходных записей: {snapshot.raw_count}",
+            f"валидных ID: {len(snapshot.players)}",
+            f"отброшено: {snapshot.discarded_count}",
+            f"capacity: {snapshot.capacity}",
+        ]
+        if snapshot.duplicate_count:
+            details.append(f"дубликатов: {snapshot.duplicate_count}")
+        if snapshot.read_error_count:
+            details.append(f"ошибок чтения: {snapshot.read_error_count}")
+        self.status.setText(" · ".join(details))
+        for player in snapshot.radiant:
+            self.radiant_cards.addWidget(MatchPlayerCard(player, my_account_id))
+        for player in snapshot.dire:
+            self.dire_cards.addWidget(MatchPlayerCard(player, my_account_id))
+        if not snapshot.radiant:
+            self._show_empty(self.radiant_cards)
+        if not snapshot.dire:
+            self._show_empty(self.dire_cards)
+
+
 class AnalyticsPage(QWidget):
     period_changed = Signal(str)
 
@@ -602,12 +789,14 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.dashboard = DashboardPage()
         self.matches = MatchesPage()
+        self.players = PlayersPage()
         self.heroes = HeroesPage()
         self.analytics = AnalyticsPage()
         self.settings = SettingsPage(config, accounts)
         pages = [
             ("⌂  Главная", self.dashboard),
             ("▤  Матчи", self.matches),
+            ("◉  Игроки матча", self.players),
             ("♜  Герои", self.heroes),
             ("⌁  MMR и аналитика", self.analytics),
             ("⚙  Настройки", self.settings),
@@ -756,7 +945,15 @@ class MainWindow(QMainWindow):
         first = self.settings.diag.text().splitlines()[0]
         self.settings.diag.setText(f"{first}\nMMR-reader: {text}")
 
+    def set_player_snapshot(self, snapshot: PlayerSnapshot) -> None:
+        self.players.set_snapshot(snapshot, self.config.account_id)
+
+    def set_players_unavailable(self, message: str) -> None:
+        self.players.set_unavailable(message)
+
     def apply_config(self, config: AppConfig) -> None:
         self.config = config
         self.settings.config = config
+        if self.players.snapshot is not None:
+            self.players.set_snapshot(self.players.snapshot, config.account_id)
         self.refresh()

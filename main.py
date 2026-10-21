@@ -9,13 +9,14 @@ from logging.handlers import RotatingFileHandler
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QSystemTrayIcon
 
 from config import AppConfig, ConfigManager, app_data_dir
 from hero_assets import HeroCatalog, HeroImageCache
 from opendota_service import OpenDotaService, SyncResult
+from player_reader import DotaPlayerReader, PlayerSnapshot
 from qt_ui import APP_STYLE, MainWindow, app_icon
-from reader import DotaMemoryReader, platform_is_supported
+from reader import DotaMemoryReader, ReaderError, platform_is_supported
 from steam_accounts import SteamAccount, discover_steam_accounts
 from storage import MMRChange, Storage
 from tracker import MMRTracker, TrackerState
@@ -79,6 +80,26 @@ class SyncWorker(QRunnable):
             self.signals.finished.emit()
 
 
+class PlayerReadWorker(QRunnable):
+    def __init__(self, reader: DotaPlayerReader) -> None:
+        super().__init__()
+        self.reader = reader
+        self.signals = WorkerSignals()
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            self.signals.result.emit(self.reader.read())
+        except ReaderError as exc:
+            LOGGER.debug("PlayerResource read unavailable: %s", exc)
+            self.signals.error.emit(str(exc))
+        except Exception:
+            LOGGER.exception("Unexpected PlayerResource read failure")
+            self.signals.error.emit("Не удалось прочитать PlayerResource.")
+        finally:
+            self.signals.finished.emit()
+
+
 class ApplicationController(QObject):
     tracker_state = Signal(object)
     tracker_change = Signal(object)
@@ -90,6 +111,7 @@ class ApplicationController(QObject):
         config: AppConfig,
         storage: Storage,
         tracker: MMRTracker,
+        player_reader: DotaPlayerReader,
         accounts: list[SteamAccount],
     ) -> None:
         super().__init__()
@@ -98,9 +120,11 @@ class ApplicationController(QObject):
         self.config = config
         self.storage = storage
         self.tracker = tracker
+        self.player_reader = player_reader
         self.accounts = accounts
         self.thread_pool = QThreadPool.globalInstance()
         self.sync_running = False
+        self.player_read_running = False
         self.shutting_down = False
         self._last_tracker_view: tuple[int | None, int, int | None] | None = None
         self.catalog = HeroCatalog(app_data_dir() / "cache")
@@ -117,6 +141,9 @@ class ApplicationController(QObject):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.sync_now)
         self._reset_timer()
+        self.player_timer = QTimer(self)
+        self.player_timer.timeout.connect(self.poll_players)
+        self._reset_player_timer()
 
     def _create_tray(self) -> QSystemTrayIcon:
         tray = QSystemTrayIcon(app_icon(), self)
@@ -144,6 +171,7 @@ class ApplicationController(QObject):
         self.window.show()
         self.tracker.start()
         QTimer.singleShot(250, self.sync_now)
+        QTimer.singleShot(500, self.poll_players)
 
     def show_window(self) -> None:
         self.window.showNormal()
@@ -152,6 +180,32 @@ class ApplicationController(QObject):
 
     def _reset_timer(self) -> None:
         self.timer.start(self.config.match_sync_interval_minutes * 60_000)
+
+    def _reset_player_timer(self) -> None:
+        self.player_timer.start(max(2_000, round(self.config.poll_interval_seconds * 1_000)))
+
+    @Slot()
+    def poll_players(self) -> None:
+        if self.player_read_running or self.shutting_down:
+            return
+        self.player_read_running = True
+        worker = PlayerReadWorker(self.player_reader)
+        worker.signals.result.connect(self._players_succeeded)
+        worker.signals.error.connect(self._players_failed)
+        worker.signals.finished.connect(self._players_finished)
+        self.thread_pool.start(worker)
+
+    @Slot(object)
+    def _players_succeeded(self, snapshot: PlayerSnapshot) -> None:
+        self.window.set_player_snapshot(snapshot)
+
+    @Slot(str)
+    def _players_failed(self, message: str) -> None:
+        self.window.set_players_unavailable(message)
+
+    @Slot()
+    def _players_finished(self) -> None:
+        self.player_read_running = False
 
     @Slot()
     def sync_now(self) -> None:
@@ -249,6 +303,7 @@ class ApplicationController(QObject):
         self.tracker.update_config(updated)
         self.window.apply_config(updated)
         self._reset_timer()
+        self._reset_player_timer()
         self.window.set_sync_status("Настройки сохранены")
         if account_changed:
             self.sync_now()
@@ -259,6 +314,7 @@ class ApplicationController(QObject):
             return
         self.shutting_down = True
         self.timer.stop()
+        self.player_timer.stop()
         self.tracker.stop()
         self.thread_pool.waitForDone(10_000)
         self.tray.hide()
@@ -269,7 +325,15 @@ class ApplicationController(QObject):
 def _select_initial_account(config: AppConfig, accounts: list[SteamAccount]) -> AppConfig:
     if config.account_id is not None or not config.auto_detect_steam or not accounts:
         return config
+    # Never guess when several people have logged into Steam on this PC.  The
+    # GUI asks once and persists the explicit choice below.
+    if len(accounts) != 1:
+        return config
     selected = accounts[0]
+    return _config_with_account(config, selected)
+
+
+def _config_with_account(config: AppConfig, selected: SteamAccount) -> AppConfig:
     return replace(
         config,
         account_id=selected.account_id,
@@ -297,6 +361,25 @@ def run() -> int:
         LOGGER.exception("Steam account discovery failed")
         accounts = []
     selected = _select_initial_account(config, accounts)
+    if (
+        selected.account_id is None
+        and selected.auto_detect_steam
+        and len(accounts) > 1
+    ):
+        labels = [
+            f"{account.display_name} · Account ID {account.account_id}"
+            for account in accounts
+        ]
+        label, accepted = QInputDialog.getItem(
+            None,
+            "Выбор Steam-аккаунта",
+            "Найдено несколько локальных Steam-аккаунтов:",
+            labels,
+            0,
+            False,
+        )
+        if accepted:
+            selected = _config_with_account(config, accounts[labels.index(label)])
     if selected != config:
         manager.save(selected)
     config = selected
@@ -305,7 +388,10 @@ def run() -> int:
         storage.bind_legacy_mmr_history(config.account_id)
     reader = DotaMemoryReader(config.root_offset, config.lookup_mode)
     tracker = MMRTracker(reader, storage, config)
-    controller = ApplicationController(app, manager, config, storage, tracker, accounts)
+    player_reader = DotaPlayerReader()
+    controller = ApplicationController(
+        app, manager, config, storage, tracker, player_reader, accounts
+    )
     app.aboutToQuit.connect(lambda: controller.shutdown() if not controller.shutting_down else None)
     controller.start()
     return app.exec()
