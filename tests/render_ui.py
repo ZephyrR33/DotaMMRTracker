@@ -1,0 +1,76 @@
+"""Render deterministic UI screenshots for manual/CI visual verification."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from config import AppConfig
+from hero_assets import HeroCatalog, HeroImageCache
+from opendota_service import parse_matches
+from qt_ui import APP_STYLE, MainWindow
+from storage import Storage
+
+
+def main() -> int:
+    root = Path(__file__).resolve().parents[1]
+    output = root / "screenshots"
+    output.mkdir(exist_ok=True)
+    database = output / "visual-test.sqlite3"
+    if database.exists():
+        database.unlink()
+    storage = Storage(database)
+    account_id = 123456
+    raw = json.loads((root / "tests" / "fixtures" / "matches.json").read_text(encoding="utf-8"))
+    # Fill a full 20-row history while keeping all values explicitly synthetic.
+    expanded = []
+    for index in range(20):
+        item = dict(raw[index % len(raw)])
+        item["match_id"] = 9100 - index
+        item["start_time"] = raw[0]["start_time"] - index * 5400
+        item["hero_id"] = 1 + index % 3
+        item["radiant_win"] = index % 3 != 1
+        item["player_slot"] = 0
+        expanded.append(item)
+    storage.upsert_matches(parse_matches(account_id, expanded))
+    base = datetime.now(timezone.utc) - timedelta(days=14)
+    mmr = 3810
+    for index, delta in enumerate((25, -25, 25, 25, -25, 25, 25, -25, 25)):
+        storage.add_change(mmr, mmr + delta, base + timedelta(days=index * 1.5), account_id)
+        mmr += delta
+    storage.set_last_mmr(mmr, account_id)
+    app = QApplication([])
+    app.setStyleSheet(APP_STYLE)
+    catalog = HeroCatalog(output / "cache")
+    catalog.update({
+        1: __import__("models").HeroInfo(1, "antimage", "Anti-Mage", ""),
+        2: __import__("models").HeroInfo(2, "axe", "Axe", ""),
+        3: __import__("models").HeroInfo(3, "bane", "Bane", ""),
+    })
+    images = HeroImageCache(output / "cache", catalog)
+    window = MainWindow(storage, AppConfig(account_id=account_id), [], catalog, images)
+    window.resize(1260, 820)
+    window.refresh(mmr, 50)
+    window.show()
+    app.processEvents()
+    names = ("dashboard", "matches", "heroes", "analytics", "settings")
+    for index, name in enumerate(names):
+        window.stack.setCurrentIndex(index)
+        app.processEvents()
+        if not window.grab().save(str(output / f"{name}.png")):
+            raise RuntimeError(f"Could not render {name}")
+    window.close()
+    storage.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

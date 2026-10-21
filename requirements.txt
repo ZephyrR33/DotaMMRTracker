@@ -1,0 +1,5 @@
+psutil>=6.0,<8
+PySide6>=6.8,<7
+dota2parser @ git+https://github.com/ZephyrR33/dota2parser.git@de4c943ad8e399ac70003d42e1bc6f54b950cff7
+pytest>=8.3,<10
+pyinstaller>=6.10,<7

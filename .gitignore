@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+build/
+dist/
+*.spec
+.reference/
+screenshots/
+.test-tmp-*/
+.build-test-tmp/
+.exe-test-data*/
