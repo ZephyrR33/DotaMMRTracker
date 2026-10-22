@@ -1,17 +1,34 @@
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any, Protocol
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
-from models import HeroInfo, MatchRecord
+from models import HeroInfo, MatchRecord, PlayerProfile, PlayerPublicData, PopularHero
 
 
 LOGGER = logging.getLogger(__name__)
 
 
+class OpenDotaErrorKind(str, Enum):
+    NETWORK = "network"
+    RATE_LIMIT = "rate_limit"
+    PRIVATE = "private"
+    INVALID = "invalid"
+    UNKNOWN = "unknown"
+
+
 class OpenDotaError(RuntimeError):
     """User-facing OpenDota synchronization failure."""
+
+    def __init__(self, message: str, kind: OpenDotaErrorKind = OpenDotaErrorKind.UNKNOWN) -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
 class ClientProtocol(Protocol):
@@ -26,6 +43,22 @@ class SyncResult:
     account_id: int
     matches: list[MatchRecord]
     heroes: dict[int, HeroInfo]
+    recent_count: int = 0
+    history_count: int = 0
+    sources_differed: bool = False
+
+
+def classify_error(exc: Exception) -> OpenDotaErrorKind:
+    text = str(exc).casefold()
+    if "429" in text or "rate" in text or "limit" in text:
+        return OpenDotaErrorKind.RATE_LIMIT
+    if "connect" in text or "network" in text or "timeout" in text or "соедин" in text:
+        return OpenDotaErrorKind.NETWORK
+    if "403" in text or "404" in text or "private" in text or "закрыт" in text:
+        return OpenDotaErrorKind.PRIVATE
+    if "unexpected" in text or "invalid" in text or "некоррект" in text:
+        return OpenDotaErrorKind.INVALID
+    return OpenDotaErrorKind.UNKNOWN
 
 
 def parse_matches(account_id: int, payload: list[dict[str, Any]]) -> list[MatchRecord]:
@@ -79,6 +112,51 @@ def parse_heroes(payload: object) -> dict[int, HeroInfo]:
     return heroes
 
 
+def parse_profile(account_id: int, payload: object) -> PlayerProfile:
+    if not isinstance(payload, dict):
+        raise OpenDotaError(
+            "OpenDota вернула некорректный профиль.", OpenDotaErrorKind.INVALID
+        )
+    raw_profile = payload.get("profile")
+    if not isinstance(raw_profile, dict):
+        return PlayerProfile(account_id, "", "", None, None, False)
+    personaname = raw_profile.get("personaname")
+    avatar = raw_profile.get("avatarfull") or raw_profile.get("avatarmedium") or raw_profile.get("avatar")
+    rank_tier = payload.get("rank_tier")
+    leaderboard_rank = payload.get("leaderboard_rank")
+    return PlayerProfile(
+        account_id=account_id,
+        personaname=personaname.strip() if isinstance(personaname, str) else "",
+        avatar_url=avatar if isinstance(avatar, str) else "",
+        rank_tier=rank_tier if isinstance(rank_tier, int) and not isinstance(rank_tier, bool) else None,
+        leaderboard_rank=(
+            leaderboard_rank
+            if isinstance(leaderboard_rank, int) and not isinstance(leaderboard_rank, bool)
+            else None
+        ),
+        profile_available=True,
+    )
+
+
+def parse_popular_heroes(payload: object, limit: int = 2) -> tuple[PopularHero, ...]:
+    if not isinstance(payload, list):
+        raise OpenDotaError(
+            "OpenDota вернула некорректную статистику героев.",
+            OpenDotaErrorKind.INVALID,
+        )
+    parsed: list[PopularHero] = []
+    for raw in payload:
+        if not isinstance(raw, dict):
+            continue
+        hero_id, games, wins = raw.get("hero_id"), raw.get("games"), raw.get("win")
+        if not all(isinstance(value, int) and not isinstance(value, bool) for value in (hero_id, games, wins)):
+            continue
+        if hero_id > 0 and games > 0:
+            parsed.append(PopularHero(hero_id, games, max(0, min(wins, games))))
+    parsed.sort(key=lambda item: (item.games, item.wins, -item.hero_id), reverse=True)
+    return tuple(parsed[: max(0, limit)])
+
+
 class OpenDotaService:
     def __init__(self, client: ClientProtocol | None = None) -> None:
         if client is None:
@@ -91,16 +169,65 @@ class OpenDotaService:
 
     def sync(self, account_id: int, limit: int = 20) -> SyncResult:
         try:
-            raw_matches = self.client.get_matches(account_id, limit=limit)
+            history_payload = self.client.get_matches(account_id, limit=limit)
+            recent_payload = self.client._request(f"/players/{account_id}/recentMatches")
             raw_heroes = self.client._request("/constants/heroes")
         except Exception as exc:
             # dota2parser deliberately removes URLs/API keys from its exceptions.
-            raise OpenDotaError(str(exc) or "Не удалось получить данные OpenDota.") from exc
+            raise OpenDotaError(
+                str(exc) or "Не удалось получить данные OpenDota.", classify_error(exc)
+            ) from exc
+        history = parse_matches(account_id, history_payload)
+        recent = parse_matches(account_id, recent_payload)
+        combined = parse_matches(
+            account_id,
+            [*(json.loads(row.raw_json) for row in recent),
+             *(json.loads(row.raw_json) for row in history)],
+        )[:limit]
         return SyncResult(
             account_id=account_id,
-            matches=parse_matches(account_id, raw_matches),
+            matches=combined,
             heroes=parse_heroes(raw_heroes),
+            recent_count=len(recent),
+            history_count=len(history),
+            sources_differed=[row.match_id for row in recent] != [row.match_id for row in history],
         )
+
+    def player_public_data(self, account_id: int) -> PlayerPublicData:
+        try:
+            profile_payload = self.client._request(f"/players/{account_id}")
+            heroes_payload = self.client._request(f"/players/{account_id}/heroes")
+        except Exception as exc:
+            raise OpenDotaError(
+                str(exc) or "Не удалось получить публичный профиль OpenDota.",
+                classify_error(exc),
+            ) from exc
+        return PlayerPublicData(
+            parse_profile(account_id, profile_payload),
+            parse_popular_heroes(heroes_payload, 2),
+        )
+
+    def refresh_player(self, account_id: int) -> None:
+        """Request OpenDota full-history refresh. Call only from an explicit user action."""
+        query: dict[str, str] = {}
+        api_key = getattr(self.client, "api_key", None)
+        if api_key:
+            query["api_key"] = str(api_key)
+        suffix = "?" + urlencode(query) if query else ""
+        request = Request(
+            f"https://api.opendota.com/api/players/{account_id}/refresh{suffix}",
+            method="POST",
+            headers={"User-Agent": "DotaMMRTracker/2.0", "Accept": "application/json"},
+        )
+        try:
+            with urlopen(request, timeout=20) as response:
+                if response.status not in {200, 202}:
+                    raise OpenDotaError(f"OpenDota refresh: HTTP {response.status}")
+        except HTTPError as exc:
+            kind = OpenDotaErrorKind.RATE_LIMIT if exc.code == 429 else classify_error(exc)
+            raise OpenDotaError(f"OpenDota refresh: HTTP {exc.code}", kind) from None
+        except (URLError, TimeoutError, OSError) as exc:
+            raise OpenDotaError("Нет связи с OpenDota при обновлении истории.", OpenDotaErrorKind.NETWORK) from exc
 
     def match_details(self, match_id: int) -> dict[str, Any]:
         try:

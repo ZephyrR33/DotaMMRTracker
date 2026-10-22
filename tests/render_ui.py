@@ -14,7 +14,9 @@ from PySide6.QtWidgets import QApplication
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config import AppConfig
-from hero_assets import HeroCatalog, HeroImageCache
+from gsi import CurrentHero
+from hero_assets import AvatarImageCache, HeroCatalog, HeroImageCache
+from models import PlayerProfile, PlayerPublicData, PopularHero
 from opendota_service import parse_matches
 from player_reader import MatchPlayer, PlayerSnapshot, TEAM_DIRE, TEAM_RADIANT
 from qt_ui import APP_STYLE, MainWindow
@@ -57,7 +59,8 @@ def main() -> int:
         3: __import__("models").HeroInfo(3, "bane", "Bane", ""),
     })
     images = HeroImageCache(output / "cache", catalog)
-    window = MainWindow(storage, AppConfig(account_id=account_id), [], catalog, images)
+    avatars = AvatarImageCache(output / "cache")
+    window = MainWindow(storage, AppConfig(account_id=account_id), [], catalog, images, avatars)
     window.set_player_snapshot(
         PlayerSnapshot(
             pid=4242,
@@ -74,6 +77,19 @@ def main() -> int:
             read_error_count=0,
         )
     )
+    window.set_player_public_data({
+        account_id: PlayerPublicData(
+            PlayerProfile(account_id, "zephyrツ", "", 33),
+            (PopularHero(1, 85, 39), PopularHero(2, 63, 35)),
+        ),
+        200000: PlayerPublicData(PlayerProfile(200000, "Radiant Support", "", 42), (PopularHero(3, 44, 24),)),
+        300000: PlayerPublicData(PlayerProfile(300000, "Dire Mid", "", 61), ()),
+        400000: PlayerPublicData(PlayerProfile(400000, "", "", None, None, False), ()),
+    })
+    window.set_current_heroes({
+        account_id: CurrentHero(account_id, 1, "confirmed"),
+        200000: CurrentHero(200000, None, "not_picked"),
+    }, "GSI: 1 подтверждённый пик; скрытые пики не угадываются")
     window.resize(1260, 820)
     window.refresh(mmr, 50)
     window.show()

@@ -89,3 +89,30 @@ class HeroInfo:
     @property
     def image_url(self) -> str:
         return f"https://cdn.cloudflare.steamstatic.com{self.image_path}" if self.image_path else ""
+
+
+@dataclass(frozen=True, slots=True)
+class PopularHero:
+    hero_id: int
+    games: int
+    wins: int
+
+    @property
+    def winrate(self) -> float | None:
+        return round(self.wins / self.games * 100, 2) if self.games > 0 else None
+
+
+@dataclass(frozen=True, slots=True)
+class PlayerProfile:
+    account_id: int
+    personaname: str
+    avatar_url: str
+    rank_tier: int | None
+    leaderboard_rank: int | None = None
+    profile_available: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class PlayerPublicData:
+    profile: PlayerProfile
+    popular_heroes: tuple[PopularHero, ...] = ()

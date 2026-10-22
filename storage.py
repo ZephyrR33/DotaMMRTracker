@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 from pathlib import Path
 
-from models import MatchRecord
+from models import MatchRecord, PlayerProfile, PlayerPublicData, PopularHero
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,6 +18,17 @@ class MMRChange:
     new_mmr: int
     delta: int
     account_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MMRMatchLink:
+    change_id: int
+    account_id: int
+    status: str
+    match_id: int | None
+    baseline_match_id: int | None
+    reason: str
+    last_attempt_at: str | None
 
 
 class Storage:
@@ -86,7 +98,65 @@ class Storage:
             "CREATE INDEX IF NOT EXISTS idx_matches_account_time "
             "ON matches(account_id, start_time DESC)"
         )
-        self._connection.execute("PRAGMA user_version = 2")
+        self._connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS mmr_match_links (
+                change_id INTEGER PRIMARY KEY,
+                account_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                match_id INTEGER,
+                baseline_match_id INTEGER,
+                reason TEXT NOT NULL DEFAULT '',
+                last_attempt_at TEXT,
+                FOREIGN KEY(change_id) REFERENCES mmr_history(id),
+                UNIQUE(account_id, match_id)
+            )
+            """
+        )
+        self._connection.execute(
+            """
+            INSERT OR IGNORE INTO mmr_match_links(change_id, account_id, status, reason)
+            SELECT id, account_id, 'pending', 'Ожидается синхронизация OpenDota'
+            FROM mmr_history WHERE account_id IS NOT NULL
+            """
+        )
+        self._connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS player_public_cache (
+                account_id INTEGER PRIMARY KEY,
+                profile_json TEXT NOT NULL,
+                heroes_json TEXT NOT NULL,
+                profile_fetched_at TEXT NOT NULL,
+                heroes_fetched_at TEXT NOT NULL
+            )
+            """
+        )
+        self._connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sync_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                account_id INTEGER,
+                level TEXT NOT NULL,
+                event TEXT NOT NULL,
+                message TEXT NOT NULL
+            )
+            """
+        )
+        self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sync_log_time ON sync_log(timestamp DESC)"
+        )
+        self._connection.execute("PRAGMA user_version = 5")
+
+    def _latest_match_id_locked(self, account_id: int | None) -> int | None:
+        if account_id is None:
+            return None
+        row = self._connection.execute(
+            "SELECT match_id FROM matches WHERE account_id = ? "
+            "ORDER BY start_time DESC, match_id DESC LIMIT 1",
+            (account_id,),
+        ).fetchone()
+        return int(row["match_id"]) if row else None
 
     def close(self) -> None:
         with self._lock:
@@ -148,6 +218,15 @@ class Storage:
                 """,
                 (change.timestamp, change.old_mmr, change.new_mmr, change.delta, account_id),
             )
+            if account_id is not None:
+                self._connection.execute(
+                    """
+                    INSERT INTO mmr_match_links(
+                        change_id, account_id, status, baseline_match_id, reason
+                    ) VALUES(?, ?, 'pending', ?, 'Ожидается новый матч OpenDota')
+                    """,
+                    (int(cursor.lastrowid), account_id, self._latest_match_id_locked(account_id)),
+                )
         return MMRChange(
             int(cursor.lastrowid), change.timestamp, change.old_mmr, change.new_mmr,
             change.delta, account_id
@@ -171,6 +250,15 @@ class Storage:
                 """,
                 (stamp, old_mmr, new_mmr, delta, account_id),
             )
+            if account_id is not None:
+                self._connection.execute(
+                    """
+                    INSERT INTO mmr_match_links(
+                        change_id, account_id, status, baseline_match_id, reason
+                    ) VALUES(?, ?, 'pending', ?, 'Ожидается новый матч OpenDota')
+                    """,
+                    (int(cursor.lastrowid), account_id, self._latest_match_id_locked(account_id)),
+                )
             key = self._account_state_key("last_mmr", account_id)
             self._connection.execute(
                 """
@@ -286,6 +374,177 @@ class Storage:
             ).fetchone()
         return int(row["count"])
 
+    def get_match(self, account_id: int, match_id: int) -> MatchRecord | None:
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT account_id, match_id, hero_id, start_time, duration, player_slot,
+                       radiant_win, won, kills, deaths, assists, gpm, xpm,
+                       lobby_type, game_mode, raw_json
+                FROM matches WHERE account_id = ? AND match_id = ?
+                """,
+                (account_id, match_id),
+            ).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        for key in ("radiant_win", "won"):
+            data[key] = None if data[key] is None else bool(data[key])
+        return MatchRecord(**data)
+
+    def linked_match_ids(self, account_id: int) -> set[int]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT match_id FROM mmr_match_links "
+                "WHERE account_id = ? AND status = 'linked' AND match_id IS NOT NULL",
+                (account_id,),
+            ).fetchall()
+        return {int(row["match_id"]) for row in rows}
+
+    def pending_mmr_links(self, account_id: int) -> list[tuple[MMRChange, MMRMatchLink]]:
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT h.id, h.timestamp, h.old_mmr, h.new_mmr, h.delta, h.account_id,
+                       l.status, l.match_id, l.baseline_match_id, l.reason, l.last_attempt_at
+                FROM mmr_history h JOIN mmr_match_links l ON l.change_id = h.id
+                WHERE h.account_id = ? AND l.status = 'pending'
+                ORDER BY h.timestamp, h.id
+                """,
+                (account_id,),
+            ).fetchall()
+        result: list[tuple[MMRChange, MMRMatchLink]] = []
+        for row in rows:
+            change = MMRChange(
+                row["id"], row["timestamp"], row["old_mmr"], row["new_mmr"],
+                row["delta"], row["account_id"],
+            )
+            link = MMRMatchLink(
+                row["id"], row["account_id"], row["status"], row["match_id"],
+                row["baseline_match_id"], row["reason"], row["last_attempt_at"],
+            )
+            result.append((change, link))
+        return result
+
+    def update_mmr_link(
+        self,
+        change_id: int,
+        *,
+        status: str,
+        reason: str,
+        match_id: int | None = None,
+    ) -> None:
+        if status not in {"pending", "ambiguous", "linked"}:
+            raise ValueError("Некорректный статус связи MMR.")
+        stamp = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                UPDATE mmr_match_links
+                SET status = ?, reason = ?, match_id = ?, last_attempt_at = ?
+                WHERE change_id = ?
+                """,
+                (status, reason, match_id, stamp, change_id),
+            )
+
+    def linked_mmr_for_match(self, account_id: int, match_id: int) -> MMRChange | None:
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT h.id, h.timestamp, h.old_mmr, h.new_mmr, h.delta, h.account_id
+                FROM mmr_history h JOIN mmr_match_links l ON l.change_id = h.id
+                WHERE l.account_id = ? AND l.match_id = ? AND l.status = 'linked'
+                """,
+                (account_id, match_id),
+            ).fetchone()
+        return MMRChange(**dict(row)) if row else None
+
+    def mmr_link_summary(self, account_id: int) -> tuple[int, int]:
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT status, COUNT(*) AS count FROM mmr_match_links
+                WHERE account_id = ? GROUP BY status
+                """,
+                (account_id,),
+            ).fetchall()
+        counts = {str(row["status"]): int(row["count"]) for row in rows}
+        return counts.get("pending", 0), counts.get("ambiguous", 0)
+
+    def add_sync_log(
+        self, account_id: int | None, event: str, message: str, level: str = "INFO"
+    ) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "INSERT INTO sync_log(timestamp, account_id, level, event, message) "
+                "VALUES(?, ?, ?, ?, ?)",
+                (datetime.now(timezone.utc).isoformat(), account_id, level, event, message),
+            )
+
+    def list_sync_log(self, limit: int = 100) -> list[dict[str, object]]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT timestamp, account_id, level, event, message "
+                "FROM sync_log ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def save_player_public_data(self, data: PlayerPublicData) -> None:
+        stamp = datetime.now(timezone.utc).isoformat()
+        profile = {
+            "account_id": data.profile.account_id,
+            "personaname": data.profile.personaname,
+            "avatar_url": data.profile.avatar_url,
+            "rank_tier": data.profile.rank_tier,
+            "leaderboard_rank": data.profile.leaderboard_rank,
+            "profile_available": data.profile.profile_available,
+        }
+        heroes = [
+            {"hero_id": row.hero_id, "games": row.games, "wins": row.wins}
+            for row in data.popular_heroes[:2]
+        ]
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                INSERT INTO player_public_cache(
+                    account_id, profile_json, heroes_json,
+                    profile_fetched_at, heroes_fetched_at
+                ) VALUES(?, ?, ?, ?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    profile_json=excluded.profile_json,
+                    heroes_json=excluded.heroes_json,
+                    profile_fetched_at=excluded.profile_fetched_at,
+                    heroes_fetched_at=excluded.heroes_fetched_at
+                """,
+                (
+                    data.profile.account_id,
+                    json.dumps(profile, ensure_ascii=False),
+                    json.dumps(heroes, ensure_ascii=False),
+                    stamp,
+                    stamp,
+                ),
+            )
+
+    def load_player_public_data(
+        self, account_id: int
+    ) -> tuple[PlayerPublicData, datetime] | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT profile_json, heroes_json, profile_fetched_at "
+                "FROM player_public_cache WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            profile = PlayerProfile(**json.loads(row["profile_json"]))
+            heroes = tuple(PopularHero(**item) for item in json.loads(row["heroes_json"]))[:2]
+            fetched = datetime.fromisoformat(row["profile_fetched_at"]).astimezone(timezone.utc)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None
+        return PlayerPublicData(profile, heroes), fetched
+
     def schema_version(self) -> int:
         with self._lock:
             row = self._connection.execute("PRAGMA user_version").fetchone()
@@ -299,6 +558,14 @@ class Storage:
         with self._lock, self._connection:
             cursor = self._connection.execute(
                 "UPDATE mmr_history SET account_id = ? WHERE account_id IS NULL", (account_id,)
+            )
+            self._connection.execute(
+                """
+                INSERT OR IGNORE INTO mmr_match_links(change_id, account_id, status, reason)
+                SELECT id, ?, 'pending', 'Ожидается синхронизация OpenDota'
+                FROM mmr_history WHERE account_id = ?
+                """,
+                (account_id, account_id),
             )
             legacy = self.get_state("last_mmr")
             if legacy is not None and self.get_state(f"last_mmr:{account_id}") is None:

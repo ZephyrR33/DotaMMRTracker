@@ -56,6 +56,7 @@ class MatchPlayer:
     team: int
     player_slot: int
     rank_tier: int | None
+    record_index: int = 0
 
     @property
     def team_name(self) -> str:
@@ -105,6 +106,7 @@ def _element_address(data: int, index: int, count: int) -> int:
 def _read_player(
     memory: PlayerMemoryBackend,
     element: int,
+    record_index: int = 0,
 ) -> MatchPlayer | None:
     steam_id64 = memory.read_uint64(
         _checked_address(element, PLAYER_STEAM_ID_OFFSET, "SteamID64")
@@ -140,6 +142,7 @@ def _read_player(
         team=team,
         player_slot=player_slot,
         rank_tier=rank_tier,
+        record_index=record_index,
     )
 
 
@@ -191,7 +194,7 @@ def read_player_snapshot(
     for index in range(count):
         element = _element_address(data, index, count)
         try:
-            player = _read_player(memory, element)
+            player = _read_player(memory, element, index)
         except (MemoryReadError, OSError):
             LOGGER.debug("PlayerResource entry %d could not be read", index, exc_info=True)
             discarded += 1
@@ -207,7 +210,8 @@ def read_player_snapshot(
         seen_steam_ids.add(player.steam_id64)
         players.append(player)
 
-    players.sort(key=lambda player: (player.team, player.player_slot, player.account_id))
+    # Preserve the replicated container order. m_nPlayerSlot is a technical
+    # identifier and is not the visual scoreboard/post-match position.
     return PlayerSnapshot(
         pid=None,
         raw_count=count,

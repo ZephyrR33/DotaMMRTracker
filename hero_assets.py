@@ -112,3 +112,50 @@ class HeroImageCache(QObject):
                 self.image_ready.emit(hero_id)
         finally:
             reply.deleteLater()
+
+
+class AvatarImageCache(QObject):
+    image_ready = Signal(int)
+
+    def __init__(self, cache_dir: Path, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.cache_dir = cache_dir / "avatars"
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.manager = QNetworkAccessManager(self)
+        self._pixmaps: dict[int, QPixmap] = {}
+        self._pending: set[int] = set()
+
+    def path_for(self, account_id: int) -> Path:
+        return self.cache_dir / f"{account_id}.png"
+
+    def pixmap(self, account_id: int, url: str) -> QPixmap:
+        cached = self._pixmaps.get(account_id)
+        if cached is not None:
+            return cached
+        path = self.path_for(account_id)
+        if path.is_file():
+            pixmap = QPixmap(str(path))
+            if not pixmap.isNull():
+                self._pixmaps[account_id] = pixmap
+                return pixmap
+        if url and account_id not in self._pending:
+            self._pending.add(account_id)
+            request = QNetworkRequest(QUrl(url))
+            request.setRawHeader(b"User-Agent", b"DotaMMRTracker/2.0")
+            reply = self.manager.get(request)
+            reply.finished.connect(
+                lambda aid=account_id, item=reply: self._finished(aid, item)
+            )
+        return HeroImageCache.placeholder((72, 72))
+
+    def _finished(self, account_id: int, reply: QNetworkReply) -> None:
+        self._pending.discard(account_id)
+        try:
+            data = bytes(reply.readAll())
+            pixmap = QPixmap()
+            if reply.error() == QNetworkReply.NetworkError.NoError and pixmap.loadFromData(data):
+                self.path_for(account_id).write_bytes(data)
+                self._pixmaps[account_id] = pixmap
+                self.image_ready.emit(account_id)
+        finally:
+            reply.deleteLater()

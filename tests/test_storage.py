@@ -80,7 +80,7 @@ def test_existing_database_is_migrated_without_history_loss(tmp_path):
     connection.commit()
     connection.close()
     storage = Storage(path)
-    assert storage.schema_version() == 2
+    assert storage.schema_version() == 5
     assert storage.count() == 1
     assert storage.bind_legacy_mmr_history(123) == 1
     assert storage.get_last_mmr(123) == 1025

@@ -74,6 +74,29 @@ def find_steam_path() -> Path | None:
     return None
 
 
+def find_dota_path(steam_path: Path | None = None) -> Path | None:
+    """Locate app 570 using Steam library metadata without reading credentials."""
+    root = steam_path or find_steam_path()
+    if root is None:
+        return None
+    libraries = [root]
+    metadata = root / "steamapps" / "libraryfolders.vdf"
+    try:
+        text = metadata.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    for raw in re.findall(r'"path"\s+"([^"]+)"', text, flags=re.IGNORECASE):
+        path = Path(raw.replace(r"\\", "\\"))
+        if path not in libraries:
+            libraries.append(path)
+    for library in libraries:
+        steamapps = library / "steamapps"
+        dota = steamapps / "common" / "dota 2 beta"
+        if (steamapps / "appmanifest_570.acf").is_file() and dota.is_dir():
+            return dota
+    return None
+
+
 _TOKEN = re.compile(r'"((?:\\.|[^"\\])*)"|([{}])')
 
 

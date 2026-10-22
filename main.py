@@ -4,7 +4,7 @@ import logging
 import os
 import sys
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
@@ -12,13 +12,16 @@ from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QSystemTrayIcon
 
 from config import AppConfig, ConfigManager, app_data_dir
-from hero_assets import HeroCatalog, HeroImageCache
+from gsi import GSIServer, CurrentHero, install_gsi_config
+from hero_assets import AvatarImageCache, HeroCatalog, HeroImageCache
 from opendota_service import OpenDotaService, SyncResult
 from player_reader import DotaPlayerReader, PlayerSnapshot
+from player_profiles import PlayerDataRepository
 from qt_ui import APP_STYLE, MainWindow, app_icon
 from reader import DotaMemoryReader, ReaderError, platform_is_supported
 from steam_accounts import SteamAccount, discover_steam_accounts
 from storage import MMRChange, Storage
+from sync_engine import reconcile_mmr_changes
 from tracker import MMRTracker, TrackerState
 
 
@@ -100,9 +103,46 @@ class PlayerReadWorker(QRunnable):
             self.signals.finished.emit()
 
 
+class PlayerDataWorker(QRunnable):
+    def __init__(self, storage: Storage, account_ids: tuple[int, ...]) -> None:
+        super().__init__()
+        self.storage = storage
+        self.account_ids = account_ids
+        self.signals = WorkerSignals()
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            self.signals.result.emit(PlayerDataRepository(self.storage).get_many(self.account_ids))
+        except Exception as exc:
+            LOGGER.exception("OpenDota player profile synchronization failed")
+            self.signals.error.emit(str(exc) or "Не удалось загрузить профили игроков")
+        finally:
+            self.signals.finished.emit()
+
+
+class RefreshWorker(QRunnable):
+    def __init__(self, account_id: int) -> None:
+        super().__init__()
+        self.account_id = account_id
+        self.signals = WorkerSignals()
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            OpenDotaService().refresh_player(self.account_id)
+            self.signals.result.emit(self.account_id)
+        except Exception as exc:
+            LOGGER.exception("OpenDota manual refresh failed")
+            self.signals.error.emit(str(exc) or "Не удалось запросить refresh OpenDota")
+        finally:
+            self.signals.finished.emit()
+
+
 class ApplicationController(QObject):
     tracker_state = Signal(object)
     tracker_change = Signal(object)
+    gsi_update = Signal(object)
 
     def __init__(
         self,
@@ -125,19 +165,34 @@ class ApplicationController(QObject):
         self.thread_pool = QThreadPool.globalInstance()
         self.sync_running = False
         self.player_read_running = False
+        self.profile_running = False
+        self.refresh_running = False
         self.shutting_down = False
+        self._profile_signature: tuple[int, ...] = ()
+        self._mmr_retry_delays = (10, 30, 90, 240, 600)
+        self._mmr_retry_index = 0
+        self._mmr_retry_generation = 0
         self._last_tracker_view: tuple[int | None, int, int | None] | None = None
         self.catalog = HeroCatalog(app_data_dir() / "cache")
         self.images = HeroImageCache(app_data_dir() / "cache", self.catalog, self)
-        self.window = MainWindow(storage, config, accounts, self.catalog, self.images)
+        self.avatars = AvatarImageCache(app_data_dir() / "cache", self)
+        self.window = MainWindow(
+            storage, config, accounts, self.catalog, self.images, self.avatars
+        )
         self.window.refresh_requested.connect(self.sync_now)
+        self.window.force_refresh_requested.connect(self.force_refresh_history)
         self.window.config_saved.connect(self.save_config)
         self.window.exit_requested.connect(self.shutdown)
         self.tracker_state.connect(self._on_tracker_state)
         self.tracker_change.connect(self._on_tracker_change)
+        self.gsi_update.connect(self._on_gsi_update)
         tracker.add_state_callback(self.tracker_state.emit)
         tracker.add_change_callback(self.tracker_change.emit)
         self.tray = self._create_tray()
+        token = self.storage.get_state("gsi_token")
+        self.gsi = GSIServer(self.gsi_update.emit, token)
+        if token is None:
+            self.storage.set_state("gsi_token", self.gsi.token)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.sync_now)
         self._reset_timer()
@@ -169,6 +224,19 @@ class ApplicationController(QObject):
     def start(self) -> None:
         self.tray.show()
         self.window.show()
+        try:
+            config_path = install_gsi_config(self.gsi.token)
+            self.gsi.start()
+            self.window.players.pick_status.setText(
+                "GSI настроен · добавьте -gamestateintegration в параметры запуска Dota 2 "
+                "и перезапустите игру; до подтверждения показывается «Пик неизвестен»"
+            )
+            self.storage.add_sync_log(
+                self.config.account_id, "gsi_ready", f"GSI config: {config_path}"
+            )
+        except OSError as exc:
+            LOGGER.warning("GSI setup unavailable: %s", exc)
+            self.window.players.pick_status.setText(f"GSI недоступен: {exc}")
         self.tracker.start()
         QTimer.singleShot(250, self.sync_now)
         QTimer.singleShot(500, self.poll_players)
@@ -198,6 +266,18 @@ class ApplicationController(QObject):
     @Slot(object)
     def _players_succeeded(self, snapshot: PlayerSnapshot) -> None:
         self.window.set_player_snapshot(snapshot)
+        signature = tuple(sorted(player.account_id for player in snapshot.players))
+        cached = PlayerDataRepository(self.storage).cached_many(signature)
+        if cached:
+            self.window.set_player_public_data(cached)
+        if signature and signature != self._profile_signature and not self.profile_running:
+            self._profile_signature = signature
+            self.profile_running = True
+            worker = PlayerDataWorker(self.storage, signature)
+            worker.signals.result.connect(self._profiles_succeeded)
+            worker.signals.error.connect(self._profiles_failed)
+            worker.signals.finished.connect(self._profiles_finished)
+            self.thread_pool.start(worker)
 
     @Slot(str)
     def _players_failed(self, message: str) -> None:
@@ -206,6 +286,18 @@ class ApplicationController(QObject):
     @Slot()
     def _players_finished(self) -> None:
         self.player_read_running = False
+
+    @Slot(object)
+    def _profiles_succeeded(self, data: dict) -> None:
+        self.window.set_player_public_data(data)
+
+    @Slot(str)
+    def _profiles_failed(self, message: str) -> None:
+        self.storage.add_sync_log(self.config.account_id, "profiles_error", message, "WARNING")
+
+    @Slot()
+    def _profiles_finished(self) -> None:
+        self.profile_running = False
 
     @Slot()
     def sync_now(self) -> None:
@@ -223,6 +315,47 @@ class ApplicationController(QObject):
         worker.signals.finished.connect(self._sync_finished)
         self.thread_pool.start(worker)
 
+    @Slot()
+    def force_refresh_history(self) -> None:
+        account_id = self.config.account_id
+        if account_id is None or self.refresh_running:
+            return
+        last = self.storage.get_state(f"last_manual_refresh:{account_id}")
+        if last:
+            try:
+                elapsed = datetime.now(timezone.utc) - datetime.fromisoformat(last).astimezone(timezone.utc)
+            except ValueError:
+                elapsed = timedelta.max
+            if elapsed < timedelta(minutes=15):
+                remaining = max(1, round((timedelta(minutes=15) - elapsed).total_seconds() / 60))
+                self.window.set_sync_status(
+                    f"Refresh OpenDota уже запрашивался; повтор возможен через {remaining} мин"
+                )
+                return
+        self.refresh_running = True
+        self.window.matches.force_refresh.setEnabled(False)
+        self.window.set_sync_status("Запрашиваем обновление истории OpenDota…")
+        worker = RefreshWorker(account_id)
+        worker.signals.result.connect(self._refresh_requested_ok)
+        worker.signals.error.connect(self._sync_failed)
+        worker.signals.finished.connect(self._refresh_finished)
+        self.thread_pool.start(worker)
+
+    @Slot(object)
+    def _refresh_requested_ok(self, account_id: int) -> None:
+        if account_id != self.config.account_id:
+            return
+        stamp = datetime.now(timezone.utc).isoformat()
+        self.storage.set_state(f"last_manual_refresh:{account_id}", stamp)
+        self.storage.add_sync_log(account_id, "manual_refresh", "POST /players/{id}/refresh принят")
+        self.window.set_sync_status("OpenDota приняла refresh; повторная проверка через 15 секунд")
+        QTimer.singleShot(15_000, self.sync_now)
+
+    @Slot()
+    def _refresh_finished(self) -> None:
+        self.refresh_running = False
+        self.window.matches.force_refresh.setEnabled(True)
+
     @Slot(object)
     def _sync_succeeded(self, result: SyncResult) -> None:
         if result.account_id != self.config.account_id:
@@ -233,7 +366,22 @@ class ApplicationController(QObject):
         self.catalog.update(result.heroes)
         stamp = datetime.now().astimezone().strftime("%d.%m.%Y %H:%M")
         self.storage.set_state(f"last_sync:{result.account_id}", datetime.now().astimezone().isoformat())
-        self.window.set_sync_status(f"Загружено матчей: {len(result.matches)}", stamp)
+        self.storage.set_state(f"last_check:{result.account_id}", datetime.now().astimezone().isoformat())
+        source_note = " · endpoint-ы различались" if result.sources_differed else ""
+        outcomes = reconcile_mmr_changes(self.storage, result.account_id)
+        linked = sum(row.status == "linked" for row in outcomes)
+        pending = sum(row.status == "pending" for row in outcomes)
+        status = f"Матчей: {len(result.matches)}{source_note}"
+        if linked:
+            status += f" · привязано MMR: {linked}"
+        elif pending:
+            status += " · ожидается новый матч"
+        self.window.set_sync_status(status, stamp)
+        self.storage.add_sync_log(
+            result.account_id,
+            "sync_ok",
+            f"recentMatches={result.recent_count}, matches={result.history_count}, linked={linked}, pending={pending}",
+        )
         state = self.tracker.snapshot()
         self.window.refresh(state.current_mmr, state.session_change)
         if had_history and self.config.notifications_enabled:
@@ -247,6 +395,10 @@ class ApplicationController(QObject):
                     f"{result_text} · {hero}", f"K/D/A {stats} · Match ID {latest.match_id}",
                     QSystemTrayIcon.MessageIcon.Information, 7000,
                 )
+        if pending:
+            self._schedule_mmr_retry()
+        else:
+            self._mmr_retry_generation += 1
 
     @Slot(str)
     def _sync_failed(self, message: str) -> None:
@@ -258,7 +410,15 @@ class ApplicationController(QObject):
             friendly = "Нет связи с OpenDota — показан кеш"
         elif "http 404" in lowered:
             friendly = "Профиль недоступен или закрыт"
-        self.window.set_sync_status(friendly)
+        stamp = datetime.now().astimezone().strftime("%d.%m.%Y %H:%M")
+        if self.config.account_id is not None:
+            self.storage.set_state(
+                f"last_check:{self.config.account_id}", datetime.now().astimezone().isoformat()
+            )
+        self.window.set_sync_status(friendly, stamp)
+        self.storage.add_sync_log(self.config.account_id, "sync_error", friendly, "ERROR")
+        if self.config.account_id is not None and self.storage.pending_mmr_links(self.config.account_id):
+            self._schedule_mmr_retry()
 
     @Slot()
     def _sync_finished(self) -> None:
@@ -282,11 +442,50 @@ class ApplicationController(QObject):
 
     @Slot(object)
     def _on_tracker_change(self, change: MMRChange) -> None:
+        self.storage.add_sync_log(
+            change.account_id, "mmr_change", f"MMR {change.old_mmr} → {change.new_mmr} ({change.delta:+d})"
+        )
+        self._mmr_retry_generation += 1
+        self._mmr_retry_index = 0
+        self.window.refresh(change.new_mmr, self.tracker.snapshot().session_change)
+        self._schedule_mmr_retry()
         if self.config.notifications_enabled:
             self.tray.showMessage(
                 f"MMR {change.delta:+d}", f"{change.old_mmr} → {change.new_mmr}",
                 QSystemTrayIcon.MessageIcon.Information, 6000,
             )
+
+    def _schedule_mmr_retry(self) -> None:
+        account_id = self.config.account_id
+        if account_id is None or not self.storage.pending_mmr_links(account_id):
+            return
+        if self._mmr_retry_index >= len(self._mmr_retry_delays):
+            self.window.set_sync_status(
+                "OpenDota ещё не знает о матче; автоматические попытки завершены, доступно ручное обновление"
+            )
+            return
+        delay = self._mmr_retry_delays[self._mmr_retry_index]
+        self._mmr_retry_index += 1
+        generation = self._mmr_retry_generation
+        self.window.set_sync_status(f"Ожидается новый матч · следующая проверка через {delay} сек")
+        QTimer.singleShot(delay * 1000, lambda: self._run_mmr_retry(generation))
+
+    def _run_mmr_retry(self, generation: int) -> None:
+        if generation != self._mmr_retry_generation or self.shutting_down:
+            return
+        if self.sync_running:
+            self._schedule_mmr_retry()
+            return
+        self.sync_now()
+
+    @Slot(object)
+    def _on_gsi_update(self, heroes: dict[int, CurrentHero]) -> None:
+        confirmed = sum(row.state == "confirmed" for row in heroes.values())
+        status = (
+            f"GSI: подтверждено пиков с точной связью player → hero: {confirmed}; "
+            "непереданные и скрытые пики не угадываются"
+        )
+        self.window.set_current_heroes(heroes, status)
 
     @Slot(object)
     def save_config(self, updated: AppConfig) -> None:
@@ -316,6 +515,7 @@ class ApplicationController(QObject):
         self.timer.stop()
         self.player_timer.stop()
         self.tracker.stop()
+        self.gsi.stop()
         self.thread_pool.waitForDone(10_000)
         self.tray.hide()
         self.storage.close()

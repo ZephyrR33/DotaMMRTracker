@@ -69,7 +69,7 @@ def _player(
     return element
 
 
-def test_reads_players_and_sorts_by_team_and_slot():
+def test_reads_players_preserving_stable_container_order():
     memory, module, data = _container(3, 4)
     _player(memory, data, 0, 300, TEAM_DIRE, 8, 55)
     _player(memory, data, 1, 100, TEAM_RADIANT, 3, 44)
@@ -79,9 +79,11 @@ def test_reads_players_and_sorts_by_team_and_slot():
 
     assert snapshot.raw_count == 3
     assert snapshot.capacity == 4
-    assert [row.account_id for row in snapshot.radiant] == [200, 100]
+    assert [row.account_id for row in snapshot.players] == [300, 100, 200]
+    assert [row.account_id for row in snapshot.radiant] == [100, 200]
     assert [row.account_id for row in snapshot.dire] == [300]
-    assert snapshot.players[0].steam_id64 == STEAM_ID64_BASE + 200
+    assert snapshot.players[0].steam_id64 == STEAM_ID64_BASE + 300
+    assert [row.record_index for row in snapshot.players] == [0, 1, 2]
     assert snapshot.discarded_count == 0
 
 

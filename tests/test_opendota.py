@@ -5,7 +5,15 @@ import pytest
 
 from analytics import summarize_heroes, summarize_winrate
 from models import MatchRecord
-from opendota_service import OpenDotaError, OpenDotaService, parse_heroes, parse_matches
+from opendota_service import (
+    OpenDotaError,
+    OpenDotaErrorKind,
+    OpenDotaService,
+    parse_heroes,
+    parse_matches,
+    parse_popular_heroes,
+    parse_profile,
+)
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "matches.json"
@@ -61,3 +69,45 @@ def test_malformed_match_is_skipped_without_inventing_values():
     rows = parse_matches(123456, [{"match_id": 1}, fixture_matches()[0]])
     assert len(rows) == 1
     assert rows[0].match_id == 9003
+
+
+def test_missing_public_profile_keeps_id_without_invented_name():
+    profile = parse_profile(123, {"profile": None, "rank_tier": None})
+    assert profile.account_id == 123
+    assert profile.personaname == ""
+    assert profile.profile_available is False
+
+
+def test_popular_heroes_are_sorted_by_games_and_limited_to_two():
+    rows = parse_popular_heroes([
+        {"hero_id": 1, "games": 5, "win": 3},
+        {"hero_id": 2, "games": 20, "win": 10},
+        {"hero_id": 3, "games": 12, "win": 9},
+    ])
+    assert [row.hero_id for row in rows] == [2, 3]
+    assert rows[0].winrate == 50.0
+
+
+def test_sync_merges_recent_and_matches_without_duplicate_ids():
+    class Client:
+        def get_matches(self, *_args, **_kwargs):
+            return fixture_matches()[1:]
+
+        def _request(self, path, *_args, **_kwargs):
+            if path.endswith("recentMatches"):
+                return fixture_matches()[:2]
+            return {"1": {"id": 1, "name": "npc_dota_hero_antimage", "localized_name": "Anti-Mage", "img": ""}}
+
+    result = OpenDotaService(Client()).sync(123456, 20)
+    assert [row.match_id for row in result.matches] == [9003, 9002, 9001]
+    assert result.sources_differed is True
+
+
+def test_rate_limit_is_classified():
+    class Client:
+        def get_matches(self, *_args, **_kwargs):
+            raise RuntimeError("API returned HTTP 429")
+
+    with pytest.raises(OpenDotaError) as caught:
+        OpenDotaService(Client()).sync(123456)
+    assert caught.value.kind == OpenDotaErrorKind.RATE_LIMIT
