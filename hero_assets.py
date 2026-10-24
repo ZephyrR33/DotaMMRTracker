@@ -97,7 +97,7 @@ class HeroImageCache(QObject):
             return
         self._pending.add(hero_id)
         request = QNetworkRequest(QUrl(url))
-        request.setRawHeader(b"User-Agent", b"DotaMMRTracker/2.0")
+        request.setRawHeader(b"User-Agent", b"DotaMMRTracker/2.1")
         reply = self.manager.get(request)
         reply.finished.connect(lambda rid=hero_id, item=reply: self._finished(rid, item))
 
@@ -141,7 +141,7 @@ class AvatarImageCache(QObject):
         if url and account_id not in self._pending:
             self._pending.add(account_id)
             request = QNetworkRequest(QUrl(url))
-            request.setRawHeader(b"User-Agent", b"DotaMMRTracker/2.0")
+            request.setRawHeader(b"User-Agent", b"DotaMMRTracker/2.1")
             reply = self.manager.get(request)
             reply.finished.connect(
                 lambda aid=account_id, item=reply: self._finished(aid, item)

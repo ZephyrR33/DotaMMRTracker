@@ -17,7 +17,7 @@ python -m pip install --upgrade pip
 if errorlevel 1 goto :error
 python -m pip install -r requirements.txt
 if errorlevel 1 goto :error
-python -m pytest -q -p no:cacheprovider --basetemp=.build-test-tmp
+python -m pytest -q -p no:cacheprovider --basetemp=.build-test-tmp-v21
 if errorlevel 1 goto :error
 
 rem Keep unrelated developer runtimes out of PyInstaller's DLL discovery.

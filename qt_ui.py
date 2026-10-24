@@ -5,7 +5,7 @@ import webbrowser
 from datetime import datetime, timedelta
 from typing import Callable
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -29,15 +29,17 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
+    QTabWidget,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
 from analytics import summarize_heroes, summarize_mmr_periods, summarize_winrate
 from config import AppConfig
-from gsi import CurrentHero
 from hero_assets import AvatarImageCache, HeroCatalog, HeroImageCache
 from models import MatchRecord, PlayerPublicData
+from opendota_service import OpenDotaService
 from player_reader import MatchPlayer, PlayerSnapshot, TEAM_DIRE, TEAM_RADIANT
 from steam_accounts import SteamAccount
 from storage import MMRChange, Storage
@@ -70,12 +72,13 @@ COLORS["muted"] = COLORS["text_secondary"]
 APP_STYLE = f"""
 * {{ font-family: "Segoe UI"; color: {COLORS['text']}; }}
 *:disabled {{ color: {COLORS['text_disabled']}; }}
-QMainWindow, QWidget#root {{ background: {COLORS['bg']}; }}
+QMainWindow, QWidget#root, QDialog, QMessageBox {{ background: {COLORS['bg']}; }}
 QFrame#sidebar {{ background: {COLORS['sidebar']}; border-right: 1px solid {COLORS['border']}; }}
 QFrame[card="true"] {{ background: {COLORS['card']}; border: 1px solid {COLORS['border']}; border-radius: 16px; }}
 QFrame[match="win"] {{ background: #12251c; border: 1px solid #245c3c; border-radius: 14px; }}
 QFrame[match="loss"] {{ background: #28171d; border: 1px solid #64303b; border-radius: 14px; }}
 QFrame[match="unknown"] {{ background: {COLORS['card']}; border: 1px solid {COLORS['border']}; border-radius: 14px; }}
+QFrame[highlight="true"] {{ border: 2px solid {COLORS['focus']}; background: #2b2040; }}
 QFrame[playerCard="true"] {{ background: {COLORS['card']}; border: 1px solid {COLORS['border']}; border-radius: 12px; }}
 QFrame[miniHero="true"] {{ background: {COLORS['card_alt']}; border: 1px solid {COLORS['border']}; border-radius: 9px; }}
 QLabel#radiantBadge {{ color: {COLORS['green']}; font-weight: 700; }}
@@ -125,6 +128,11 @@ QMenu::item:selected {{ background: {COLORS['selection']}; color: {COLORS['text_
 QMenu::item:disabled {{ background: transparent; color: {COLORS['text_disabled']}; }}
 QMenu::separator {{ background: {COLORS['border']}; height: 1px; margin: 5px 8px; }}
 QToolTip {{ background: #241f2c; color: {COLORS['text']}; border: 1px solid {COLORS['border']}; padding: 5px; }}
+QTabWidget::pane {{ background: {COLORS['card']}; border: 1px solid {COLORS['border']}; border-radius: 10px; }}
+QTabBar::tab {{ background: {COLORS['card_alt']}; color: {COLORS['muted']}; border: 1px solid {COLORS['border']}; padding: 8px 14px; }}
+QTabBar::tab:selected {{ background: {COLORS['selection']}; color: {COLORS['text_selected']}; }}
+QProgressBar {{ background: #100e14; border: 1px solid {COLORS['border']}; border-radius: 6px; min-height: 12px; }}
+QProgressBar::chunk {{ background: {COLORS['purple']}; border-radius: 5px; }}
 """
 
 
@@ -165,8 +173,10 @@ class StatCard(QFrame):
         layout.setContentsMargins(18, 15, 18, 15)
         label = QLabel(title)
         label.setObjectName("muted")
+        label.setWordWrap(True)
         self.value = QLabel(value)
         self.value.setObjectName("statValue")
+        self.value.setWordWrap(True)
         if accent:
             self.value.setStyleSheet(f"color: {accent};")
         layout.addWidget(label)
@@ -196,20 +206,40 @@ class WinrateBar(QWidget):
 
 
 class MMRChart(QWidget):
+    point_clicked = Signal(object)
+
     def __init__(self) -> None:
         super().__init__()
-        self.points: list[tuple[datetime, int]] = []
+        self.points: list[tuple[datetime, int, MMRChange | None]] = []
+        self.match_by_change: dict[int, MatchRecord] = {}
+        self.link_state_by_change: dict[int, tuple[str, int | None]] = {}
+        self.tooltip_by_change: dict[int, str] = {}
+        self._hit_points: list[tuple[QPointF, MMRChange]] = []
+        self.setMouseTracking(True)
         self.setMinimumHeight(230)
 
-    def set_changes(self, changes: list[MMRChange], current_mmr: int | None = None) -> None:
+    def set_changes(
+        self,
+        changes: list[MMRChange],
+        current_mmr: int | None = None,
+        *,
+        match_by_change: dict[int, MatchRecord] | None = None,
+        link_state_by_change: dict[int, tuple[str, int | None]] | None = None,
+        tooltip_by_change: dict[int, str] | None = None,
+    ) -> None:
         ordered = list(reversed(changes))
         self.points = []
+        self.match_by_change = match_by_change or {}
+        self.link_state_by_change = link_state_by_change or {}
+        self.tooltip_by_change = tooltip_by_change or {}
         if ordered:
             first = ordered[0]
-            self.points.append((datetime.fromisoformat(first.timestamp), first.old_mmr))
-            self.points.extend((datetime.fromisoformat(row.timestamp), row.new_mmr) for row in ordered)
+            self.points.append((datetime.fromisoformat(first.timestamp), first.old_mmr, None))
+            self.points.extend(
+                (datetime.fromisoformat(row.timestamp), row.new_mmr, row) for row in ordered
+            )
         elif current_mmr is not None:
-            self.points = [(datetime.now().astimezone(), current_mmr)]
+            self.points = [(datetime.now().astimezone(), current_mmr, None)]
         self.update()
 
     def paintEvent(self, _event) -> None:
@@ -224,14 +254,14 @@ class MMRChart(QWidget):
             painter.setPen(QColor(COLORS["muted"]))
             painter.drawText(area, Qt.AlignmentFlag.AlignCenter, "История MMR появится после подтверждённых изменений")
             return
-        values = [value for _, value in self.points]
+        values = [value for _, value, _ in self.points]
         low, high = min(values), max(values)
         padding = max(20, (high - low) // 6)
         low, high = low - padding, high + padding
         path = QPainterPath()
         fill = QPainterPath()
         points: list[QPointF] = []
-        for idx, (_, value) in enumerate(self.points):
+        for idx, (_, value, _) in enumerate(self.points):
             x = area.left() + area.width() * (idx / max(1, len(self.points) - 1))
             y = area.bottom() - area.height() * ((value - low) / max(1, high - low))
             points.append(QPointF(x, y))
@@ -250,20 +280,89 @@ class MMRChart(QWidget):
         painter.fillPath(fill, gradient)
         painter.setPen(QPen(QColor(COLORS["purple2"]), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         painter.drawPath(path)
+        self._hit_points = []
+        for point, (_, _, change) in zip(points, self.points):
+            if change is None:
+                continue
+            match = self.match_by_change.get(change.id or -1)
+            color = (
+                COLORS["green"] if match and match.won is True
+                else COLORS["red"] if match and match.won is False
+                else COLORS["purple2"]
+            )
+            painter.setPen(QPen(QColor(COLORS["bg"]), 2))
+            painter.setBrush(QColor(color))
+            painter.drawEllipse(point, 6, 6)
+            self._hit_points.append((point, change))
         painter.setPen(QColor(COLORS["muted"]))
         painter.drawText(QRectF(0, area.top() - 8, 43, 20), Qt.AlignmentFlag.AlignRight, str(high))
         painter.drawText(QRectF(0, area.bottom() - 10, 43, 20), Qt.AlignmentFlag.AlignRight, str(low))
 
+    def _change_at(self, position: QPointF) -> MMRChange | None:
+        for point, change in self._hit_points:
+            if (point.x() - position.x()) ** 2 + (point.y() - position.y()) ** 2 <= 100:
+                return change
+        return None
+
+    def mouseMoveEvent(self, event) -> None:
+        change = self._change_at(event.position())
+        if change is None:
+            QToolTip.hideText()
+            return
+        tooltip = self.tooltip_by_change.get(change.id or -1)
+        if not tooltip:
+            stamp = datetime.fromisoformat(change.timestamp).astimezone().strftime("%d.%m.%Y %H:%M")
+            tooltip = f"{change.delta:+d} MMR · рейтинг {change.new_mmr}<br>{stamp}"
+        QToolTip.showText(event.globalPosition().toPoint(), tooltip, self, self.rect())
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            change = self._change_at(event.position())
+            if change is not None:
+                self.point_clicked.emit(change)
+
+
+class _WorkerSignals(QObject):
+    result = Signal(object)
+    error = Signal(str)
+
+
+class _MatchDetailsWorker(QRunnable):
+    def __init__(self, match_id: int) -> None:
+        super().__init__()
+        self.match_id = match_id
+        self.signals = _WorkerSignals()
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            self.signals.result.emit(OpenDotaService().match_details(self.match_id))
+        except Exception as exc:
+            self.signals.error.emit(str(exc))
+
 
 class MatchDetailsDialog(QDialog):
-    def __init__(self, match: MatchRecord, hero_name: str, parent=None) -> None:
+    def __init__(
+        self,
+        match: MatchRecord,
+        hero_name: str,
+        catalog: HeroCatalog | None = None,
+        images: HeroImageCache | None = None,
+        load_remote_details: bool = True,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"Матч {match.match_id}")
-        self.resize(560, 500)
+        self.catalog = catalog
+        self.images = images
+        self.resize(980, 720)
         layout = QVBoxLayout(self)
         title = QLabel(f"{hero_name} · {'Победа' if match.won else 'Поражение' if match.won is False else 'Результат неизвестен'}")
         title.setObjectName("title")
         layout.addWidget(title)
+        tabs = QTabWidget()
+        overview = QWidget()
+        overview_layout = QVBoxLayout(overview)
         form = QFormLayout()
         started = match.started_at.astimezone().strftime("%d.%m.%Y %H:%M")
         duration = f"{match.duration // 60}:{match.duration % 60:02d}"
@@ -278,7 +377,38 @@ class MatchDetailsDialog(QDialog):
         }
         for key, value in values.items():
             form.addRow(key, QLabel(value))
-        layout.addLayout(form)
+        overview_layout.addLayout(form)
+
+        roster_title = QLabel("Составы команд")
+        roster_title.setObjectName("sectionTitle")
+        overview_layout.addWidget(roster_title)
+        self.roster_status = QLabel(
+            "Загрузка расширенной статистики OpenDota…"
+            if load_remote_details else
+            "Расширенная статистика не загружалась в режиме визуального теста"
+        )
+        self.roster_status.setObjectName("muted")
+        self.roster_status.setWordWrap(True)
+        overview_layout.addWidget(self.roster_status)
+        teams = QHBoxLayout()
+        self.radiant_roster = QVBoxLayout()
+        self.dire_roster = QVBoxLayout()
+        for name, color, team_layout in (
+            ("Radiant", COLORS["green"], self.radiant_roster),
+            ("Dire", COLORS["red"], self.dire_roster),
+        ):
+            team_card = QFrame()
+            team_card.setProperty("card", True)
+            team_box = QVBoxLayout(team_card)
+            heading = QLabel(name)
+            heading.setStyleSheet(f"font-size: 16px; font-weight: 800; color: {color};")
+            team_box.addWidget(heading)
+            team_box.addLayout(team_layout)
+            teams.addWidget(team_card, 1)
+        overview_layout.addLayout(teams)
+        overview_layout.addStretch()
+        tabs.addTab(overview, "Обзор")
+
         raw = QLabel(json.dumps(json.loads(match.raw_json), ensure_ascii=False, indent=2))
         raw.setObjectName("muted")
         raw.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -286,7 +416,8 @@ class MatchDetailsDialog(QDialog):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(raw)
-        layout.addWidget(scroll, 1)
+        tabs.addTab(scroll, "Диагностика JSON")
+        layout.addWidget(tabs, 1)
         actions = QHBoxLayout()
         open_button = QPushButton("Открыть в OpenDota ↗")
         open_button.setObjectName("primary")
@@ -297,6 +428,79 @@ class MatchDetailsDialog(QDialog):
         actions.addStretch()
         actions.addWidget(close_button)
         layout.addLayout(actions)
+        if load_remote_details:
+            self._details_worker = _MatchDetailsWorker(match.match_id)
+            self._details_worker.signals.result.connect(self._set_match_details)
+            self._details_worker.signals.error.connect(self._set_match_details_unavailable)
+            QThreadPool.globalInstance().start(self._details_worker)
+
+    @Slot(object)
+    def _set_match_details(self, payload: dict) -> None:
+        players = payload.get("players") if isinstance(payload, dict) else None
+        if not isinstance(players, list) or not players:
+            self._set_match_details_unavailable("")
+            return
+        clear_layout(self.radiant_roster)
+        clear_layout(self.dire_roster)
+        radiant_score = payload.get("radiant_score")
+        dire_score = payload.get("dire_score")
+        score = (
+            f"Счёт {radiant_score}:{dire_score} · "
+            if isinstance(radiant_score, int) and isinstance(dire_score, int) else ""
+        )
+        self.roster_status.setText(f"{score}получено игроков: {len(players)} · источник: OpenDota")
+        for player in players:
+            if not isinstance(player, dict):
+                continue
+            slot = player.get("player_slot")
+            target = self.radiant_roster if isinstance(slot, int) and slot < 128 else self.dire_roster
+            target.addWidget(self._player_detail_row(player))
+
+    def _player_detail_row(self, player: dict) -> QWidget:
+        row = QFrame()
+        row.setProperty("miniHero", True)
+        box = QHBoxLayout(row)
+        box.setContentsMargins(7, 5, 7, 5)
+        hero_id = player.get("hero_id") if isinstance(player.get("hero_id"), int) else 0
+        portrait = QLabel()
+        portrait.setFixedSize(58, 34)
+        if hero_id and self.images is not None:
+            portrait.setPixmap(
+                self.images.pixmap(hero_id).scaled(
+                    portrait.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        box.addWidget(portrait)
+        name = player.get("personaname") if isinstance(player.get("personaname"), str) else ""
+        hero = self.catalog.get(hero_id).localized_name if hero_id and self.catalog else f"Герой #{hero_id}" if hero_id else "Герой неизвестен"
+        kills = player.get("kills") if isinstance(player.get("kills"), int) else "—"
+        deaths = player.get("deaths") if isinstance(player.get("deaths"), int) else "—"
+        assists = player.get("assists") if isinstance(player.get("assists"), int) else "—"
+        gpm = player.get("gold_per_min") if isinstance(player.get("gold_per_min"), int) else "—"
+        xpm = player.get("xp_per_min") if isinstance(player.get("xp_per_min"), int) else "—"
+        net = player.get("net_worth") if isinstance(player.get("net_worth"), int) else "—"
+        damage = player.get("hero_damage") if isinstance(player.get("hero_damage"), int) else "—"
+        text = QLabel(f"<b>{name or 'Игрок'}</b> · {hero}<br>K/D/A {kills}/{deaths}/{assists} · GPM/XPM {gpm}/{xpm} · NW {net} · урон {damage}")
+        text.setWordWrap(True)
+        box.addWidget(text, 1)
+        account_id = player.get("account_id")
+        if isinstance(account_id, int) and account_id > 0:
+            link = QPushButton("Dotabuff ↗")
+            link.setStyleSheet("padding: 5px 7px; font-size: 10px;")
+            link.clicked.connect(
+                lambda _checked=False, value=account_id: webbrowser.open(
+                    f"https://www.dotabuff.com/players/{value}"
+                )
+            )
+            box.addWidget(link)
+        return row
+
+    @Slot(str)
+    def _set_match_details_unavailable(self, _reason: str) -> None:
+        self.roster_status.setText(
+            "Расширенная статистика состава OpenDota недоступна; поля не подставляются"
+        )
 
 
 class MatchCard(QFrame):
@@ -336,7 +540,7 @@ class MatchCard(QFrame):
         mode = "Рейтинг" if match.is_ranked else "Обычная"
         when = match.started_at.astimezone().strftime("%d %b · %H:%M")
         duration = f"{match.duration // 60}:{match.duration % 60:02d}"
-        meta = QLabel(f"{mode}\n{duration} · {when}")
+        meta = QLabel(f"{mode} · {match.source}\n{duration} · {when}")
         meta.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         meta.setObjectName("muted")
         meta.setFixedWidth(125)
@@ -364,7 +568,14 @@ class MatchCard(QFrame):
             self._update_image()
 
     def show_details(self) -> None:
-        MatchDetailsDialog(self.match, self.catalog.get(self.hero_id).localized_name, self).exec()
+        MatchDetailsDialog(
+            self.match,
+            self.catalog.get(self.hero_id).localized_name,
+            self.catalog,
+            self.images,
+            True,
+            self,
+        ).exec()
 
 
 class DashboardPage(QWidget):
@@ -391,7 +602,8 @@ class DashboardPage(QWidget):
         self.today = StatCard("Изменение сегодня", "0")
         self.winrate = StatCard("Винрейт", "—")
         self.streak = StatCard("Текущая серия", "—")
-        for card in (self.mmr, self.today, self.winrate, self.streak):
+        self.latest = StatCard("Последнее изменение MMR", "Нет данных")
+        for card in (self.mmr, self.today, self.latest, self.winrate, self.streak):
             stats.addWidget(card, 1)
         layout.addLayout(stats)
         chart_card = QFrame()
@@ -450,7 +662,7 @@ class MatchesPage(QWidget):
         self.summary = QLabel("История ещё не загружена")
         self.summary.setObjectName("muted")
         layout.addWidget(self.summary)
-        self.sync_status = QLabel("OpenDota: ожидание первой проверки")
+        self.sync_status = QLabel("Источники матчей: ожидание первой проверки")
         self.sync_status.setObjectName("muted")
         self.sync_status.setWordWrap(True)
         layout.addWidget(self.sync_status)
@@ -499,7 +711,6 @@ class MatchPlayerCard(QFrame):
         player: MatchPlayer,
         my_account_id: int | None,
         public: PlayerPublicData | None,
-        current_hero: CurrentHero | None,
         catalog: HeroCatalog,
         images: HeroImageCache,
         avatars: AvatarImageCache,
@@ -507,7 +718,6 @@ class MatchPlayerCard(QFrame):
         super().__init__()
         self.player = player
         self.public = public
-        self.current_hero = current_hero
         self.catalog = catalog
         self.images = images
         self.avatars = avatars
@@ -634,8 +844,8 @@ class MatchPlayerCard(QFrame):
             self._update_avatar()
 
     def _update_current_hero(self) -> None:
-        if self.current_hero and self.current_hero.state == "confirmed" and self.current_hero.hero_id:
-            hero_id = self.current_hero.hero_id
+        if self.player.hero_state == "confirmed" and self.player.hero_id:
+            hero_id = self.player.hero_id
             self.current_label.setText(self.catalog.get(hero_id).localized_name)
             self.current_portrait.setPixmap(
                 self.images.pixmap(hero_id).scaled(
@@ -644,14 +854,19 @@ class MatchPlayerCard(QFrame):
                 )
             )
         else:
-            state = self.current_hero.state if self.current_hero else "unknown"
-            self.current_label.setText("Пик не сделан" if state == "not_picked" else "Пик неизвестен")
+            state = self.player.hero_state
+            labels = {
+                "not_picked": "Герой не выбран",
+                "hidden": "Пик скрыт",
+                "unavailable": "Информация недоступна",
+            }
+            self.current_label.setText(labels.get(state, "Информация недоступна"))
             self.current_portrait.setPixmap(
                 self.images.placeholder((104, 58)).scaled(self.current_portrait.size())
             )
 
     def _hero_ready(self, hero_id: int) -> None:
-        if self.current_hero and self.current_hero.hero_id == hero_id:
+        if self.player.hero_id == hero_id:
             self._update_current_hero()
 
 
@@ -664,8 +879,10 @@ class PlayersPage(QWidget):
         self.snapshot: PlayerSnapshot | None = None
         self.my_account_id: int | None = None
         self.public_data: dict[int, PlayerPublicData] = {}
-        self.current_heroes: dict[int, CurrentHero] = {}
-        self.gsi_status = "GSI: ожидание данных; скрытые пики не раскрываются"
+        self.pick_source_status = (
+            "Пики: client.dll → C_DOTA_PlayerResource → PlayerID_t → "
+            "m_nSelectedHeroID; нулевые и скрытые пики не угадываются"
+        )
         outer = QVBoxLayout(self)
         outer.setContentsMargins(28, 24, 28, 24)
         outer.setSpacing(10)
@@ -676,7 +893,7 @@ class PlayersPage(QWidget):
         self.status.setObjectName("muted")
         self.status.setWordWrap(True)
         outer.addWidget(self.status)
-        self.pick_status = QLabel(self.gsi_status)
+        self.pick_status = QLabel(self.pick_source_status)
         self.pick_status.setObjectName("muted")
         self.pick_status.setWordWrap(True)
         outer.addWidget(self.pick_status)
@@ -734,12 +951,6 @@ class PlayersPage(QWidget):
         self.public_data.update(data)
         self._render()
 
-    def set_current_heroes(self, heroes: dict[int, CurrentHero], status: str) -> None:
-        self.current_heroes = dict(heroes)
-        self.gsi_status = status
-        self.pick_status.setText(status)
-        self._render()
-
     def _render(self) -> None:
         if self.snapshot is None:
             return
@@ -765,6 +976,10 @@ class PlayersPage(QWidget):
             details.append(f"дубликатов: {snapshot.duplicate_count}")
         if snapshot.read_error_count:
             details.append(f"ошибок чтения: {snapshot.read_error_count}")
+        confirmed_heroes = sum(player.hero_state == "confirmed" for player in snapshot.players)
+        details.append(f"подтверждённых героев: {confirmed_heroes}")
+        if snapshot.hero_read_error_count:
+            details.append(f"ошибок чтения героев: {snapshot.hero_read_error_count}")
         self.status.setText(" · ".join(details))
         for player in snapshot.radiant:
             self.radiant_cards.addWidget(self._card(player))
@@ -780,7 +995,6 @@ class PlayersPage(QWidget):
             player,
             self.my_account_id,
             self.public_data.get(player.account_id),
-            self.current_heroes.get(player.account_id),
             self.catalog,
             self.images,
             self.avatars,
@@ -834,6 +1048,9 @@ class AnalyticsPage(QWidget):
         self.session = QLabel("Изменений: 0")
         self.session.setObjectName("muted")
         layout.addWidget(self.session)
+        self.coverage = QLabel("")
+        self.coverage.setStyleSheet(f"color: {COLORS['red']}; font-weight: 700;")
+        layout.addWidget(self.coverage)
 
 
 class SettingsPage(QWidget):
@@ -880,7 +1097,7 @@ class SettingsPage(QWidget):
         form.addRow("", self.notifications)
         form.addRow("", self.startup)
         form.addRow("", self.minimize)
-        self.diag = QLabel("OpenDota: ожидание синхронизации\nMMR-reader: инициализация")
+        self.diag = QLabel("Источники матчей: ожидание синхронизации\nMMR-reader: инициализация")
         self.diag.setObjectName("muted")
         self.diag.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         form.addRow("Диагностика", self.diag)
@@ -946,7 +1163,7 @@ class MainWindow(QMainWindow):
         self.avatars = avatars
         self.ranked_only = False
         self.analytics_period = "all"
-        self.setWindowTitle("DotaMMRTracker 2.0")
+        self.setWindowTitle("DotaMMRTracker 2.1")
         self.setWindowIcon(app_icon())
         self.setMinimumSize(1050, 700)
         self.resize(1260, 820)
@@ -992,7 +1209,7 @@ class MainWindow(QMainWindow):
             if idx == 0:
                 button.setChecked(True)
         side.addStretch()
-        version = QLabel("2.0 · OpenDota")
+        version = QLabel("2.1 · OpenDota + локальный кеш")
         version.setObjectName("muted")
         version.setAlignment(Qt.AlignmentFlag.AlignCenter)
         side.addWidget(version)
@@ -1003,6 +1220,8 @@ class MainWindow(QMainWindow):
         self.matches.force_refresh_requested.connect(self.force_refresh_requested)
         self.heroes.sort.currentIndexChanged.connect(lambda _index: self.refresh())
         self.analytics.period_changed.connect(self._analytics_period_changed)
+        self.dashboard.chart.point_clicked.connect(self._chart_point_clicked)
+        self.analytics.chart.point_clicked.connect(self._chart_point_clicked)
         self.settings.save_requested.connect(self.config_saved)
         self.refresh()
 
@@ -1029,21 +1248,62 @@ class MainWindow(QMainWindow):
             return
         matches = self.storage.list_matches(account_id, 20, self.ranked_only)
         all_matches = self.storage.list_matches(account_id, 20, False)
-        changes = self.storage.list_changes(5000, account_id)
+        changes = self.storage.list_changes(20, account_id)
         if current_mmr is None:
             current_mmr = self.storage.get_last_mmr(account_id)
         mmr = summarize_mmr_periods(changes, current_mmr)
+        links = self.storage.change_match_links(account_id)
+        match_by_change: dict[int, MatchRecord] = {}
+        tooltips: dict[int, str] = {}
+        for change in changes:
+            if change.id is None:
+                continue
+            status, match_id = links.get(change.id, ("pending", None))
+            match = self.storage.get_match(account_id, match_id) if match_id is not None else None
+            if match is not None:
+                match_by_change[change.id] = match
+                hero = self.catalog.get(match.hero_id).localized_name
+                result = "Победа" if match.won is True else "Поражение" if match.won is False else "Результат неизвестен"
+                image_path = self.images.path_for(match.hero_id)
+                image = f'<img src="{image_path.as_uri()}" width="72" height="42"><br>' if image_path.is_file() else ""
+                tooltips[change.id] = (
+                    f"{image}<b>{hero}</b> · {result}<br>"
+                    f"{change.delta:+d} MMR · рейтинг {change.new_mmr}<br>"
+                    f"{match.started_at.astimezone().strftime('%d.%m.%Y %H:%M')} · Match ID {match.match_id}"
+                )
+            elif status == "unavailable":
+                tooltips[change.id] = (
+                    f"{change.delta:+d} MMR · рейтинг {change.new_mmr}<br>"
+                    "Данные этого матча больше не хранятся локально"
+                )
         winrate = summarize_winrate(matches)
         self.dashboard.mmr.value.setText(str(current_mmr) if current_mmr is not None else "—")
         self.dashboard.today.value.setText(fmt_delta(mmr.today))
         self.dashboard.today.value.setStyleSheet(f"color: {COLORS['green'] if mmr.today >= 0 else COLORS['red']};")
+        latest = changes[0] if changes else None
+        if latest:
+            self.dashboard.latest.value.setText(
+                f"{fmt_delta(latest.delta)} MMR\n"
+                f"{datetime.fromisoformat(latest.timestamp).astimezone().strftime('%H:%M')}"
+            )
+            latest_color = COLORS["green"] if latest.delta > 0 else COLORS["red"] if latest.delta < 0 else COLORS["muted"]
+            self.dashboard.latest.value.setStyleSheet(f"color: {latest_color};")
+        else:
+            self.dashboard.latest.value.setText("Нет данных")
+            self.dashboard.latest.value.setStyleSheet(f"color: {COLORS['muted']};")
         self.dashboard.winrate.value.setText(f"{winrate.winrate:.1f}%" if winrate.winrate is not None else "—")
         streak = (f"{winrate.streak} побед" if winrate.streak > 0 else
                   f"{abs(winrate.streak)} поражений" if winrate.streak < 0 else "—")
         self.dashboard.streak.value.setText(streak)
         self.dashboard.win_label.setText(f"{winrate.wins} побед · {winrate.losses} поражений · {winrate.played} матчей")
         self.dashboard.bar.set_ratio(winrate.wins / winrate.played if winrate.played else 0)
-        self.dashboard.chart.set_changes(changes, current_mmr)
+        self.dashboard.chart.set_changes(
+            changes,
+            current_mmr,
+            match_by_change=match_by_change,
+            link_state_by_change=links,
+            tooltip_by_change=tooltips,
+        )
         self._refresh_matches(matches)
         self._refresh_heroes(all_matches)
         pending, ambiguous = self.storage.mmr_link_summary(account_id)
@@ -1075,11 +1335,26 @@ class MainWindow(QMainWindow):
             ]
             title = {"day": "Последние 24 часа", "week": "Последние 7 дней", "month": "Последние 30 дней"}[self.analytics_period]
         self.analytics.chart_title.setText(title)
-        self.analytics.chart.set_changes(chart_changes, current_mmr)
+        selected_ids = {row.id for row in chart_changes if row.id is not None}
+        self.analytics.chart.set_changes(
+            chart_changes,
+            current_mmr,
+            match_by_change={key: value for key, value in match_by_change.items() if key in selected_ids},
+            link_state_by_change={key: value for key, value in links.items() if key in selected_ids},
+            tooltip_by_change={key: value for key, value in tooltips.items() if key in selected_ids},
+        )
+        coverage_start = None
+        if self.analytics_period != "all":
+            coverage_start = datetime.now().astimezone() - timedelta(
+                days={"day": 1, "week": 7, "month": 30}[self.analytics_period]
+            )
+        complete = self.storage.mmr_history_is_complete_since(account_id, coverage_start)
+        self.analytics.coverage.setText("" if complete else "Данные за период неполные")
         self.analytics.session.setText(f"Подтверждённых изменений: {mmr.changes} · За текущую сессию: {fmt_delta(session_change)}")
 
     def _refresh_matches(self, matches: list[MatchRecord]) -> None:
         clear_layout(self.matches.cards)
+        self._match_cards: dict[int, MatchCard] = {}
         summary = summarize_winrate(matches)
         self.matches.summary.setText(
             f"Показано {len(matches)} · {summary.wins} побед · {summary.losses} поражений · "
@@ -1092,10 +1367,58 @@ class MainWindow(QMainWindow):
             self.matches.cards.addWidget(empty)
         for row in matches:
             linked = self.storage.linked_mmr_for_match(row.account_id, row.match_id)
-            self.matches.cards.addWidget(
-                MatchCard(row, self.catalog, self.images, linked.delta if linked else None)
-            )
+            card = MatchCard(
+                    row,
+                    self.catalog,
+                    self.images,
+                    linked.delta if linked else None,
+                )
+            self._match_cards[row.match_id] = card
+            self.matches.cards.addWidget(card)
         self.matches.cards.addStretch()
+
+    @Slot(object)
+    def _chart_point_clicked(self, change: MMRChange) -> None:
+        if change.id is None:
+            return
+        status, match_id = self.storage.change_match_links(
+            self.config.account_id or 0
+        ).get(change.id, ("pending", None))
+        if match_id is None:
+            self.stack.setCurrentWidget(self.analytics)
+            if status == "unavailable":
+                QMessageBox.information(
+                    self,
+                    "Матч не хранится",
+                    "Данные этого матча больше не хранятся локально. Историческая догрузка отключена.",
+                )
+            return
+        match = self.storage.get_match(self.config.account_id or 0, match_id)
+        if match is None:
+            self.stack.setCurrentWidget(self.analytics)
+            QMessageBox.information(
+                self,
+                "Матч не хранится",
+                "Данные этого матча больше не хранятся локально. Историческая догрузка отключена.",
+            )
+            return
+        self.stack.setCurrentWidget(self.matches)
+        self._refresh_matches(self.storage.list_matches(match.account_id, 20, self.ranked_only))
+        card = self._match_cards.get(match_id)
+        if card is not None:
+            card.setProperty("highlight", True)
+            card.style().unpolish(card)
+            card.style().polish(card)
+            self.matches.scroll.ensureWidgetVisible(card, 0, 24)
+            QTimer.singleShot(1800, lambda target=card: self._clear_match_highlight(target))
+
+    @staticmethod
+    def _clear_match_highlight(card: MatchCard) -> None:
+        if card.parent() is None:
+            return
+        card.setProperty("highlight", False)
+        card.style().unpolish(card)
+        card.style().polish(card)
 
     def _refresh_heroes(self, matches: list[MatchRecord]) -> None:
         clear_layout(self.heroes.grid)
@@ -1131,8 +1454,8 @@ class MainWindow(QMainWindow):
     def set_sync_status(self, text: str, last_sync: str | None = None) -> None:
         rendered = text + (f" · {last_sync}" if last_sync else "")
         self.dashboard.subtitle.setText(rendered)
-        self.matches.sync_status.setText(f"OpenDota: {rendered}")
-        self.settings.diag.setText(f"OpenDota: {text}\nMMR-reader: {self.settings.diag.text().splitlines()[-1].removeprefix('MMR-reader: ')}")
+        self.matches.sync_status.setText(rendered)
+        self.settings.diag.setText(f"Источники матчей: {text}\nMMR-reader: {self.settings.diag.text().splitlines()[-1].removeprefix('MMR-reader: ')}")
 
     def set_tracker_status(self, text: str) -> None:
         first = self.settings.diag.text().splitlines()[0]
@@ -1143,9 +1466,6 @@ class MainWindow(QMainWindow):
 
     def set_player_public_data(self, data: dict[int, PlayerPublicData]) -> None:
         self.players.set_public_data(data)
-
-    def set_current_heroes(self, heroes: dict[int, CurrentHero], status: str) -> None:
-        self.players.set_current_heroes(heroes, status)
 
     def set_players_unavailable(self, message: str) -> None:
         self.players.set_unavailable(message)

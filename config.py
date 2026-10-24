@@ -81,7 +81,11 @@ class ConfigManager:
             return config
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-            return AppConfig.from_dict(raw)
+            config = AppConfig.from_dict(raw)
+            # Remove credentials/settings belonging to retired integrations.
+            if "stratz_api_token" in raw:
+                self.save(config)
+            return config
         except (OSError, json.JSONDecodeError, TypeError, ValueError):
             broken = self.path.with_suffix(".invalid.json")
             try:

@@ -31,6 +31,7 @@ class MatchRecord:
     lobby_type: int | None
     game_mode: int | None
     raw_json: str
+    source: str = "OpenDota"
 
     @property
     def is_ranked(self) -> bool:
@@ -47,7 +48,9 @@ class MatchRecord:
         return datetime.fromtimestamp(self.start_time, timezone.utc)
 
     @classmethod
-    def from_api(cls, account_id: int, raw: dict[str, Any]) -> "MatchRecord":
+    def from_api(
+        cls, account_id: int, raw: dict[str, Any], source: str = "OpenDota"
+    ) -> "MatchRecord":
         match_id = _optional_int(raw.get("match_id"))
         hero_id = _optional_int(raw.get("hero_id"))
         start_time = _optional_int(raw.get("start_time"))
@@ -76,6 +79,7 @@ class MatchRecord:
             lobby_type=_optional_int(raw.get("lobby_type")),
             game_mode=_optional_int(raw.get("game_mode")),
             raw_json=json.dumps(raw, ensure_ascii=False, separators=(",", ":")),
+            source=source,
         )
 
 

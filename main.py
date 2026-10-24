@@ -12,8 +12,12 @@ from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QSystemTrayIcon
 
 from config import AppConfig, ConfigManager, app_data_dir
-from gsi import GSIServer, CurrentHero, install_gsi_config
 from hero_assets import AvatarImageCache, HeroCatalog, HeroImageCache
+from match_sources import (
+    CachedMatchSource,
+    MatchSourceCoordinator,
+    OpenDotaMatchSource,
+)
 from opendota_service import OpenDotaService, SyncResult
 from player_reader import DotaPlayerReader, PlayerSnapshot
 from player_profiles import PlayerDataRepository
@@ -66,15 +70,17 @@ class WorkerSignals(QObject):
 
 
 class SyncWorker(QRunnable):
-    def __init__(self, account_id: int) -> None:
+    def __init__(self, account_id: int, storage: Storage) -> None:
         super().__init__()
         self.account_id = account_id
+        self.storage = storage
         self.signals = WorkerSignals()
 
     @Slot()
     def run(self) -> None:
         try:
-            result = OpenDotaService().sync(self.account_id, 20)
+            sources = [OpenDotaMatchSource(), CachedMatchSource(self.storage)]
+            result = MatchSourceCoordinator(sources).sync(self.account_id, 20)
             self.signals.result.emit(result)
         except Exception as exc:
             LOGGER.exception("OpenDota synchronization failed")
@@ -142,7 +148,6 @@ class RefreshWorker(QRunnable):
 class ApplicationController(QObject):
     tracker_state = Signal(object)
     tracker_change = Signal(object)
-    gsi_update = Signal(object)
 
     def __init__(
         self,
@@ -185,14 +190,9 @@ class ApplicationController(QObject):
         self.window.exit_requested.connect(self.shutdown)
         self.tracker_state.connect(self._on_tracker_state)
         self.tracker_change.connect(self._on_tracker_change)
-        self.gsi_update.connect(self._on_gsi_update)
         tracker.add_state_callback(self.tracker_state.emit)
         tracker.add_change_callback(self.tracker_change.emit)
         self.tray = self._create_tray()
-        token = self.storage.get_state("gsi_token")
-        self.gsi = GSIServer(self.gsi_update.emit, token)
-        if token is None:
-            self.storage.set_state("gsi_token", self.gsi.token)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.sync_now)
         self._reset_timer()
@@ -202,7 +202,7 @@ class ApplicationController(QObject):
 
     def _create_tray(self) -> QSystemTrayIcon:
         tray = QSystemTrayIcon(app_icon(), self)
-        tray.setToolTip("DotaMMRTracker 2.0")
+        tray.setToolTip("DotaMMRTracker 2.1")
         menu = QMenu()
         self.tray_status = QAction("MMR: —", menu)
         self.tray_status.setEnabled(False)
@@ -224,19 +224,6 @@ class ApplicationController(QObject):
     def start(self) -> None:
         self.tray.show()
         self.window.show()
-        try:
-            config_path = install_gsi_config(self.gsi.token)
-            self.gsi.start()
-            self.window.players.pick_status.setText(
-                "GSI настроен · добавьте -gamestateintegration в параметры запуска Dota 2 "
-                "и перезапустите игру; до подтверждения показывается «Пик неизвестен»"
-            )
-            self.storage.add_sync_log(
-                self.config.account_id, "gsi_ready", f"GSI config: {config_path}"
-            )
-        except OSError as exc:
-            LOGGER.warning("GSI setup unavailable: %s", exc)
-            self.window.players.pick_status.setText(f"GSI недоступен: {exc}")
         self.tracker.start()
         QTimer.singleShot(250, self.sync_now)
         QTimer.singleShot(500, self.poll_players)
@@ -309,7 +296,7 @@ class ApplicationController(QObject):
         self.sync_running = True
         self.window.dashboard.refresh_button.setEnabled(False)
         self.window.set_sync_status("Синхронизация…")
-        worker = SyncWorker(self.config.account_id)
+        worker = SyncWorker(self.config.account_id, self.storage)
         worker.signals.result.connect(self._sync_succeeded)
         worker.signals.error.connect(self._sync_failed)
         worker.signals.finished.connect(self._sync_finished)
@@ -362,25 +349,38 @@ class ApplicationController(QObject):
             return
         existing = {row.match_id for row in self.storage.list_matches(result.account_id, 100)}
         had_history = bool(existing)
-        self.storage.upsert_matches(result.matches)
+        if not result.cached:
+            self.storage.upsert_matches(result.matches)
         self.catalog.update(result.heroes)
-        stamp = datetime.now().astimezone().strftime("%d.%m.%Y %H:%M")
-        self.storage.set_state(f"last_sync:{result.account_id}", datetime.now().astimezone().isoformat())
+        now_local = datetime.now().astimezone()
+        if not result.cached:
+            self.storage.set_state(f"last_sync:{result.account_id}", now_local.isoformat())
+            self.storage.set_state(f"last_source:{result.account_id}", result.source_name)
+            stamp = now_local.strftime("%d.%m.%Y %H:%M")
+        else:
+            previous = self.storage.get_state(f"last_sync:{result.account_id}")
+            try:
+                stamp = datetime.fromisoformat(previous).astimezone().strftime("%d.%m.%Y %H:%M") if previous else "нет"
+            except ValueError:
+                stamp = "неизвестно"
         self.storage.set_state(f"last_check:{result.account_id}", datetime.now().astimezone().isoformat())
         source_note = " · endpoint-ы различались" if result.sources_differed else ""
         outcomes = reconcile_mmr_changes(self.storage, result.account_id)
         linked = sum(row.status == "linked" for row in outcomes)
         pending = sum(row.status == "pending" for row in outcomes)
-        status = f"Матчей: {len(result.matches)}{source_note}"
+        status = f"Источник: {result.source_name} · матчей: {len(result.matches)}{source_note}"
+        if result.cached:
+            status += " · внешние источники недоступны"
         if linked:
             status += f" · привязано MMR: {linked}"
         elif pending:
             status += " · ожидается новый матч"
-        self.window.set_sync_status(status, stamp)
+        self.window.set_sync_status(status, f"последняя успешная: {stamp}")
         self.storage.add_sync_log(
             result.account_id,
             "sync_ok",
-            f"recentMatches={result.recent_count}, matches={result.history_count}, linked={linked}, pending={pending}",
+            f"source={result.source_name}, recentMatches={result.recent_count}, "
+            f"matches={result.history_count}, linked={linked}, pending={pending}",
         )
         state = self.tracker.snapshot()
         self.window.refresh(state.current_mmr, state.session_change)
@@ -479,15 +479,6 @@ class ApplicationController(QObject):
         self.sync_now()
 
     @Slot(object)
-    def _on_gsi_update(self, heroes: dict[int, CurrentHero]) -> None:
-        confirmed = sum(row.state == "confirmed" for row in heroes.values())
-        status = (
-            f"GSI: подтверждено пиков с точной связью player → hero: {confirmed}; "
-            "непереданные и скрытые пики не угадываются"
-        )
-        self.window.set_current_heroes(heroes, status)
-
-    @Slot(object)
     def save_config(self, updated: AppConfig) -> None:
         account_changed = updated.account_id != self.config.account_id
         try:
@@ -515,7 +506,6 @@ class ApplicationController(QObject):
         self.timer.stop()
         self.player_timer.stop()
         self.tracker.stop()
-        self.gsi.stop()
         self.thread_pool.waitForDone(10_000)
         self.tray.hide()
         self.storage.close()
@@ -549,7 +539,7 @@ def run() -> int:
         return 1
     app = QApplication(sys.argv)
     app.setApplicationName("DotaMMRTracker")
-    app.setApplicationDisplayName("DotaMMRTracker 2.0")
+    app.setApplicationDisplayName("DotaMMRTracker 2.1")
     app.setWindowIcon(app_icon())
     app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(APP_STYLE)

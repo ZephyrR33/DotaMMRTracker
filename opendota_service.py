@@ -46,6 +46,10 @@ class SyncResult:
     recent_count: int = 0
     history_count: int = 0
     sources_differed: bool = False
+    source_name: str = "OpenDota"
+    cached: bool = False
+    attempted_sources: tuple[str, ...] = ("OpenDota",)
+    source_errors: tuple[str, ...] = ()
 
 
 def classify_error(exc: Exception) -> OpenDotaErrorKind:
@@ -70,7 +74,7 @@ def parse_matches(account_id: int, payload: list[dict[str, Any]]) -> list[MatchR
         if not isinstance(raw, dict):
             raise OpenDotaError("OpenDota вернула некорректную запись матча.")
         try:
-            row = MatchRecord.from_api(account_id, raw)
+            row = MatchRecord.from_api(account_id, raw, "OpenDota")
         except (TypeError, ValueError) as exc:
             LOGGER.warning("Skipping malformed OpenDota match: %s", exc)
             continue
@@ -217,7 +221,7 @@ class OpenDotaService:
         request = Request(
             f"https://api.opendota.com/api/players/{account_id}/refresh{suffix}",
             method="POST",
-            headers={"User-Agent": "DotaMMRTracker/2.0", "Accept": "application/json"},
+            headers={"User-Agent": "DotaMMRTracker/2.1", "Accept": "application/json"},
         )
         try:
             with urlopen(request, timeout=20) as response:

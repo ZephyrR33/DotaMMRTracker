@@ -10,5 +10,5 @@ dist-update/
 .reference/
 screenshots/
 .test-tmp-*/
-.build-test-tmp/
+.build-test-tmp*/
 .exe-test-data*/

@@ -14,12 +14,11 @@ from PySide6.QtWidgets import QApplication
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config import AppConfig
-from gsi import CurrentHero
 from hero_assets import AvatarImageCache, HeroCatalog, HeroImageCache
 from models import PlayerProfile, PlayerPublicData, PopularHero
 from opendota_service import parse_matches
 from player_reader import MatchPlayer, PlayerSnapshot, TEAM_DIRE, TEAM_RADIANT
-from qt_ui import APP_STYLE, MainWindow
+from qt_ui import APP_STYLE, MainWindow, MatchDetailsDialog
 from storage import Storage
 
 
@@ -67,7 +66,7 @@ def main() -> int:
             raw_count=6,
             capacity=8,
             players=(
-                MatchPlayer(76561197960389184, account_id, TEAM_RADIANT, 0, 54),
+                MatchPlayer(76561197960389184, account_id, TEAM_RADIANT, 0, 54, 0, 1, "confirmed"),
                 MatchPlayer(76561197960465728, 200000, TEAM_RADIANT, 3, 42),
                 MatchPlayer(76561197960565728, 300000, TEAM_DIRE, 128, 61),
                 MatchPlayer(76561197960665728, 400000, TEAM_DIRE, 130, None),
@@ -86,10 +85,6 @@ def main() -> int:
         300000: PlayerPublicData(PlayerProfile(300000, "Dire Mid", "", 61), ()),
         400000: PlayerPublicData(PlayerProfile(400000, "", "", None, None, False), ()),
     })
-    window.set_current_heroes({
-        account_id: CurrentHero(account_id, 1, "confirmed"),
-        200000: CurrentHero(200000, None, "not_picked"),
-    }, "GSI: 1 подтверждённый пик; скрытые пики не угадываются")
     window.resize(1260, 820)
     window.refresh(mmr, 50)
     window.show()
@@ -100,6 +95,19 @@ def main() -> int:
         app.processEvents()
         if not window.grab().save(str(output / f"{name}.png")):
             raise RuntimeError(f"Could not render {name}")
+    sample = storage.list_matches(account_id, 1)[0]
+    dialog = MatchDetailsDialog(
+        sample,
+        catalog.get(sample.hero_id).localized_name,
+        catalog=catalog,
+        images=images,
+        load_remote_details=False,
+    )
+    dialog.show()
+    app.processEvents()
+    if not dialog.grab().save(str(output / "match_details.png")):
+        raise RuntimeError("Could not render match details")
+    dialog.close()
     window.close()
     storage.close()
     return 0
